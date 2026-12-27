@@ -14,6 +14,9 @@ REPO_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
 SCRIPT_PATH="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
 ENV_FILE=".env"
 BACKUP_DIR="backups"
+# Holds the name of the backup to go back to, from the moment restore empties the database until the
+# restored one is whole. While it is there the database is not to be started on, or backed up.
+RESTORE_MARK="$BACKUP_DIR/.restore-unfinished"
 DB_NAME="temperature_alarms"
 SECRETS="ADMIN_TOKEN DEVICE_TOKEN DB_PASSWORD DB_ROOT_PASSWORD"
 TUNABLES="REPORT_INTERVAL_SECONDS RETENTION_DAYS HOT_WARNING_F HOT_CRITICAL_F COLD_WARNING_F DRY_WARNING_PERCENT MISSED_REPORTS_BEFORE_OFFLINE TZ DB_BUFFER_POOL_SIZE NOTIFY_COALESCE_SECONDS NOTIFY_TO_ALL"
@@ -47,6 +50,7 @@ FOLLOW=0
 TAIL=200
 SERVICE=""
 KEEP_DAYS=""
+NO_BACKUP=0
 AT="02:00"
 BOOTSTRAP=0
 DOWN=0
@@ -68,6 +72,10 @@ NOTIFY_QUIET_HOURS_OPT=""
 NOTIFY_QUIET_WEEKENDS_OPT=""
 # The SMTP password once read from stdin or the hidden prompt (read_smtp_password); never from argv.
 SMTP_PW=""
+# The backup this run made, if any (do_backup), and the version it is upgrading from (backup_before_upgrade).
+LAST_BACKUP=""
+LAST_BACKUP_AT=""
+PREVIOUS_VERSION=""
 # 1 for an install from before DB_ROOT_PASSWORD, whose root password is still DB_PASSWORD (legacy_root_env).
 LEGACY_ROOT=0
 DC_ARGS=()
@@ -105,8 +113,9 @@ With no action and a terminal, shows a menu. Actions:
                      Stream, Fedora. Uses sudo when not root. Skips what is already there.
   preflight          Check Docker, Compose v2, the daemon, the web port, and disk space
   install            Create .env from .env.example with generated secrets (keeps an existing one)
-  deploy             Install if needed, optionally git pull, build and start, wait for healthy,
-                     check /api/health through web. Also the upgrade. Safe to repeat.
+  deploy             Optionally git pull, install if needed, back up the database when the version
+                     changes, build and start, wait for healthy, check /api/health through web.
+                     Also the upgrade. Safe to repeat.
   status             Containers and the health check
   logs               Recent logs (--follow, --service api|web|db, --tail N)
   backup             mysqldump to backups/<project>_<time>.sql.gz (--keep-days N prunes older ones);
@@ -147,7 +156,8 @@ Options:
       --web-port PORT   The published port, or ADDR:PORT (install, deploy)
       --set KEY=VALUE   A tunable from .env.example (repeatable; install, deploy), or
                         TRUST_PROXY=ADDR[,ADDR] behind a TLS proxy (DEPLOYMENT.md)
-      --reconfigure     Apply --web-port/--set/--smtp-*/--notify-* to an existing .env (secrets are kept)
+      --reconfigure     Apply --web-port/--set/--smtp-*/--notify-* to an existing .env (secrets are kept).
+                        Without it, deploy stops if they differ from .env, and install leaves .env alone
 Email notifications (install, deploy; DEPLOYMENT.md, Email notifications). Off unless --smtp-host:
       --smtp-host HOST    The district's SMTP relay; `off` turns email off and clears the rest
       --smtp-port PORT    Default 587, or 465 with --smtp-secure tls
@@ -166,6 +176,7 @@ Email notifications (install, deploy; DEPLOYMENT.md, Email notifications). Off u
                           fault still go at once (off by default)
       --notify-quiet-weekends on|off  Hold warning emails all Saturday and Sunday too
       --pull / --no-pull  git pull --ff-only before deploy (asked when interactive)
+      --no-backup       deploy: upgrade without backing up the database first
       --reveal          Print tokens in full (info)
       --confirm TEXT    Answer a typed confirmation non-interactively: the project name
       --wipe            uninstall also deletes the database volume
@@ -225,6 +236,7 @@ parse_args() {
       --follow|-f) FOLLOW=1; PASS_ARGS+=("$1") ;;
       --service) need_value "$@"; SERVICE=$2; PASS_ARGS+=("$1" "$2"); shift ;;
       --tail) need_value "$@"; TAIL=$2; PASS_ARGS+=("$1" "$2"); shift ;;
+      --no-backup) NO_BACKUP=1; PASS_ARGS+=("$1") ;;
       --keep-days) need_value "$@"; KEEP_DAYS=$2; PASS_ARGS+=("$1" "$2"); shift ;;
       --at) need_value "$@"; AT=$2; PASS_ARGS+=("$1" "$2"); shift ;;
       --bootstrap) BOOTSTRAP=1 ;;
@@ -294,20 +306,32 @@ env_get() {
   printf '%s' "$line"
 }
 
-# env_set KEY VALUE: replace KEY= (or a commented "# KEY="), else append. Keeps the file's mode.
+# env_set KEY VALUE [KEY VALUE ...]: replace each KEY= (or a commented "# KEY="), else append, all in one
+# write. The new file is written beside .env, read back, and only then renamed over it, so a full disk or
+# a killed script leaves the old .env, never an empty one or half a change. Keeps the file's mode.
 # The value reaches awk through its environment: awk -v would turn a backslash in it into an escape.
 env_set() {
-  local tmp
-  tmp=$(umask 077; mktemp "${TMPDIR:-/tmp}/deploy-env.XXXXXX") || die "cannot create a temp file"
-  ENV_SET_VALUE=$2 awk -v k="$1" '
-    BEGIN { v = ENVIRON["ENV_SET_VALUE"] }
-    { sub(/\r$/, "") }
-    $0 ~ "^" k "=" { if (!done) { print k "=" v; done = 1 } ; next }
-    $0 ~ "^#[ ]*" k "=" && !done { print k "=" v; done = 1; next }
-    { print }
-    END { if (!done) print k "=" v }
-  ' "$ENV_FILE" > "$tmp" && cat "$tmp" > "$ENV_FILE"
+  local text target=$ENV_FILE tmp
+  [ -L "$target" ] && target=$(readlink "$target")
+  # The x keeps the file's last line ending, which $() would drop.
+  text=$(cat "$target" && printf x) || die "cannot read $ENV_FILE; nothing was changed"
+  while [ $# -ge 2 ]; do
+    text=$(printf '%s' "${text%x}" | ENV_SET_VALUE=$2 awk -v k="$1" '
+      BEGIN { v = ENVIRON["ENV_SET_VALUE"] }
+      { sub(/\r$/, "") }
+      $0 ~ "^" k "=" { if (!done) { print k "=" v; done = 1 } ; next }
+      $0 ~ "^#[ ]*" k "=" && !done { print k "=" v; done = 1; next }
+      { print }
+      END { if (!done) print k "=" v }
+    ' && printf x) || die "cannot rewrite $ENV_FILE; nothing was changed"
+    shift 2
+  done
+  tmp=$(umask 077; mktemp "$target.XXXXXX") || die "cannot write beside $ENV_FILE (is the disk full?); it is unchanged"
+  if cp -p "$target" "$tmp" && printf '%s' "${text%x}" > "$tmp" && [ "$(cat "$tmp" && printf x)" = "$text" ] && mv -f "$tmp" "$target"; then
+    return 0
+  fi
   rm -f "$tmp"
+  die "cannot write $ENV_FILE (is the disk full?); it is unchanged"
 }
 
 gen_secret() {
@@ -452,8 +476,9 @@ read_smtp_password() {
 # Turns email notifications off: every setting of the group emptied, since one left set without
 # SMTP_HOST stops api from starting.
 clear_notify() {
-  local k
-  for k in $NOTIFY_KEYS; do [ -z "$(env_get "$k")" ] || env_set "$k" ""; done
+  local k pairs=()
+  for k in $NOTIFY_KEYS; do [ -z "$(env_get "$k")" ] || pairs+=("$k" ""); done
+  [ ${#pairs[@]} -eq 0 ] || env_set "${pairs[@]}"
 }
 
 # write_notify HOST PORT SECURE USER PASSWORD FROM TO URL REMIND MONTHLY QUIET WEEKENDS: the whole group
@@ -461,18 +486,18 @@ clear_notify() {
 # the backend's default (587, starttls, no reminders, no monthly report, no quiet hours); an empty user
 # drops the login.
 write_notify() {
-  env_set SMTP_HOST "$1"
-  if [ -n "$2" ] || [ -n "$(env_get SMTP_PORT)" ]; then env_set SMTP_PORT "$2"; fi
-  if [ -n "$3" ] || [ -n "$(env_get SMTP_SECURE)" ]; then env_set SMTP_SECURE "$3"; fi
-  if [ -n "$4" ]; then env_set SMTP_USER "$4"; env_set SMTP_PASSWORD "'$5'"
-  else env_set SMTP_USER ""; env_set SMTP_PASSWORD ""; fi
-  env_set NOTIFY_FROM "$6"
-  env_set NOTIFY_TO "$7"
-  env_set PUBLIC_URL "$8"
-  if [ -n "$9" ] || [ -n "$(env_get NOTIFY_REMIND_HOURS)" ]; then env_set NOTIFY_REMIND_HOURS "$9"; fi
-  if [ -n "${10}" ] || [ -n "$(env_get NOTIFY_MONTHLY_REPORT)" ]; then env_set NOTIFY_MONTHLY_REPORT "${10}"; fi
-  if [ -n "${11}" ] || [ -n "$(env_get NOTIFY_QUIET_HOURS)" ]; then env_set NOTIFY_QUIET_HOURS "${11}"; fi
-  if [ -n "${12}" ] || [ -n "$(env_get NOTIFY_QUIET_WEEKENDS)" ]; then env_set NOTIFY_QUIET_WEEKENDS "${12}"; fi
+  # In one write: half of the group stops api from starting.
+  local pairs=(SMTP_HOST "$1")
+  if [ -n "$2" ] || [ -n "$(env_get SMTP_PORT)" ]; then pairs+=(SMTP_PORT "$2"); fi
+  if [ -n "$3" ] || [ -n "$(env_get SMTP_SECURE)" ]; then pairs+=(SMTP_SECURE "$3"); fi
+  if [ -n "$4" ]; then pairs+=(SMTP_USER "$4" SMTP_PASSWORD "'$5'")
+  else pairs+=(SMTP_USER "" SMTP_PASSWORD ""); fi
+  pairs+=(NOTIFY_FROM "$6" NOTIFY_TO "$7" PUBLIC_URL "$8")
+  if [ -n "$9" ] || [ -n "$(env_get NOTIFY_REMIND_HOURS)" ]; then pairs+=(NOTIFY_REMIND_HOURS "$9"); fi
+  if [ -n "${10}" ] || [ -n "$(env_get NOTIFY_MONTHLY_REPORT)" ]; then pairs+=(NOTIFY_MONTHLY_REPORT "${10}"); fi
+  if [ -n "${11}" ] || [ -n "$(env_get NOTIFY_QUIET_HOURS)" ]; then pairs+=(NOTIFY_QUIET_HOURS "${11}"); fi
+  if [ -n "${12}" ] || [ -n "$(env_get NOTIFY_QUIET_WEEKENDS)" ]; then pairs+=(NOTIFY_QUIET_WEEKENDS "${12}"); fi
+  env_set "${pairs[@]}"
 }
 
 # "every 4 h", or "off" while NOTIFY_REMIND_HOURS is empty or 0.
@@ -668,6 +693,33 @@ known_key() {
   return 1
 }
 
+settings_given() { [ -n "$WEB_PORT_OPT" ] || [ ${#SETS[@]} -gt 0 ] || notify_flags_given; }
+
+# same_setting KEY GIVEN WANTED: true when no flag was given for KEY, or .env already has what it means.
+same_setting() { [ -z "$2" ] || [ "$(env_get "$1")" = "$3" ]; }
+on_off() { case "$1" in on) printf true ;; off) printf false ;; *) printf '%s' "$1" ;; esac; }
+
+# True when .env already says all the flags do, so a first deploy's command can be run again to upgrade.
+# An SMTP login never matches: its password is on stdin, and there is no comparing it without reading it.
+settings_match_env() {
+  local kv
+  same_setting WEB_PORT "$WEB_PORT_OPT" "$WEB_PORT_OPT" || return 1
+  for kv in ${SETS[@]+"${SETS[@]}"}; do
+    known_key "${kv%%=*}" && [ "$(env_get "${kv%%=*}")" = "${kv#*=}" ] || return 1
+  done
+  [ -z "$SMTP_USER_OPT" ] \
+    && same_setting SMTP_HOST "$SMTP_HOST_OPT" "${SMTP_HOST_OPT#off}" \
+    && same_setting SMTP_PORT "$SMTP_PORT_OPT" "$SMTP_PORT_OPT" \
+    && same_setting SMTP_SECURE "$SMTP_SECURE_OPT" "$SMTP_SECURE_OPT" \
+    && same_setting NOTIFY_FROM "$NOTIFY_FROM_OPT" "$NOTIFY_FROM_OPT" \
+    && same_setting NOTIFY_TO "$NOTIFY_TO_OPT" "${NOTIFY_TO_OPT// /}" \
+    && same_setting PUBLIC_URL "$PUBLIC_URL_OPT" "${PUBLIC_URL_OPT%/}" \
+    && same_setting NOTIFY_REMIND_HOURS "$NOTIFY_REMIND_HOURS_OPT" "$NOTIFY_REMIND_HOURS_OPT" \
+    && same_setting NOTIFY_MONTHLY_REPORT "$NOTIFY_MONTHLY_REPORT_OPT" "$(on_off "$NOTIFY_MONTHLY_REPORT_OPT")" \
+    && same_setting NOTIFY_QUIET_HOURS "$NOTIFY_QUIET_HOURS_OPT" "${NOTIFY_QUIET_HOURS_OPT#off}" \
+    && same_setting NOTIFY_QUIET_WEEKENDS "$NOTIFY_QUIET_WEEKENDS_OPT" "$(on_off "$NOTIFY_QUIET_WEEKENDS_OPT")"
+}
+
 apply_flags_to_env() {
   local kv key value
   if [ -n "$WEB_PORT_OPT" ]; then
@@ -721,17 +773,28 @@ prompt_tunables() {
   fi
 }
 
+# fill_missing_secrets [new]: generates each secret .env lacks. A database volume takes its passwords only
+# when it is made, and boards hold the Device token, so for an install that already has one a missing
+# secret is lost, not new. `new` says .env was created just now, which do_install has checked for that.
 fill_missing_secrets() {
-  local k filled=""
+  local k missing="" pairs=()
   for k in $SECRETS; do
     # An older install's root already has a password, DB_PASSWORD; deploy moves it over (migrate_root_password).
     if [ "$k" = DB_ROOT_PASSWORD ] && [ "$LEGACY_ROOT" -eq 1 ]; then continue; fi
-    if [ -z "$(env_get "$k")" ]; then
-      env_set "$k" "$(gen_secret)"; filled="$filled $k"
-    fi
+    [ -n "$(env_get "$k")" ] || missing="$missing $k"
   done
-  [ -n "$filled" ] && ok "Generated${filled} (never printed; see: deploy.sh info --reveal)"
-  return 0
+  [ -n "$missing" ] || return 0
+  if [ "${1:-}" != new ] && [ "$missing" != " ADMIN_TOKEN" ] && command -v docker >/dev/null 2>&1; then
+    docker info >/dev/null 2>&1 || die "$ENV_FILE lacks$missing, and Docker does not answer, so this script cannot tell whether a database already uses the old one. Start Docker (deploy.sh preflight says what is wrong), then run this again"
+    if db_volume_exists; then lost_secrets "$ENV_FILE lacks$missing"; fi
+  fi
+  for k in $missing; do pairs+=("$k" "$(gen_secret)"); done
+  env_set "${pairs[@]}"
+  ok "Generated${missing} (never printed; see: deploy.sh info --reveal)"
+}
+
+lost_secrets() {
+  die "$1, but this install's database (volume $(project_name)_db-data) exists and opens only with the passwords it was made with. Nothing was changed. Put .env back from a copy; without one, see DEPLOYMENT.md, \"If .env is lost\""
 }
 
 # The project Compose itself runs under: -p or COMPOSE_PROJECT_NAME when given, otherwise the
@@ -838,7 +901,7 @@ do_install() {
   if [ -f "$ENV_FILE" ]; then
     ok ".env exists; keeping it"
     fill_missing_secrets
-    if [ -n "$WEB_PORT_OPT" ] || [ ${#SETS[@]} -gt 0 ] || notify_flags_given; then
+    if settings_given; then
       if [ "$RECONFIGURE" -eq 1 ] || { interactive && confirm "Write the given settings into the existing .env? Secrets are kept." n; }; then
         apply_flags_to_env
       else
@@ -848,16 +911,17 @@ do_install() {
       prompt_tunables
     fi
   else
-    (umask 077; tr -d '\r' < .env.example > "$ENV_FILE") || die "cannot write .env"
+    if db_volume_exists; then lost_secrets "there is no .env here"; fi
+    (umask 077; tr -d '\r' < .env.example > "$ENV_FILE") || { rm -f "$ENV_FILE"; die "cannot write .env (is the disk full?)"; }
     ok "created .env from .env.example"
-    fill_missing_secrets
+    fill_missing_secrets new
     # Pin the project, which names the database volume, to the one Compose picks now (the
     # folder name, or -p), so a renamed or moved checkout keeps its data. Written once, here.
     local name
     name=${PROJECT:-$(project_name)}
     env_set COMPOSE_PROJECT_NAME "$name"
     ok "COMPOSE_PROJECT_NAME=$name (names the database volume, ${name}_db-data)"
-    if [ -n "$WEB_PORT_OPT" ] || [ ${#SETS[@]} -gt 0 ] || notify_flags_given || ! interactive; then
+    if settings_given || ! interactive; then
       apply_flags_to_env
     else
       prompt_tunables
@@ -989,15 +1053,65 @@ site_url() {
 # MSYS_NO_PATHCONV, Git for Windows would be handed Git Bash's /c/... path as it is.
 app_version() { (cd "$REPO_DIR" && git log -1 --format='%h %cd' --date=short 2>/dev/null) || true; }
 
+# The version api's container was built from, running or not, as APP_VERSION above.
+installed_version() {
+  local id
+  id=$(dc ps -aq api 2>/dev/null | head -n 1)
+  [ -n "$id" ] || return 0
+  docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$id" 2>/dev/null | tr -d '\r' | sed -n 's/^APP_VERSION=//p'
+}
+
+# A new version's migrations run as api starts and are not undone, so the database is saved first. Not
+# when the same commit is deployed again, nor on a first install.
+backup_before_upgrade() {
+  db_volume_exists || return 0
+  PREVIOUS_VERSION=$(installed_version)
+  # The move of root's password has just made one.
+  [ -z "$LAST_BACKUP" ] || return 0
+  if [ -n "$APP_VERSION" ] && [ "$PREVIOUS_VERSION" = "$APP_VERSION" ] && [ -z "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+    return 0
+  fi
+  if [ "$NO_BACKUP" -eq 1 ]; then warn "upgrading without a backup (--no-backup)"; return 0; fi
+  if ! running db && ! dc up -d --wait --wait-timeout 600 db; then
+    warn "db does not start, so the database could not be backed up before this deploy"; return 0
+  fi
+  say ""
+  say "  This deploy changes the version, so the database is backed up first (--no-backup skips it)."
+  do_backup
+}
+
+# After a deploy that did not come up: what there is to go back to.
+how_to_go_back() {
+  local commit=${PREVIOUS_VERSION%% *}
+  say ""
+  if [ -n "$commit" ] && [ "$PREVIOUS_VERSION" != "$APP_VERSION" ]; then
+    say "  To go back to the version that ran before ($PREVIOUS_VERSION):"
+    say "    git checkout $commit && deploy/deploy.sh deploy --no-pull"
+    say "  It runs on the newer tables, so the data stays (DEPLOYMENT.md, \"Rolling back\")."
+  fi
+  [ -z "$LAST_BACKUP" ] || say "  The database from before this deploy: $LAST_BACKUP"
+}
+
 do_deploy() {
-  [ -f "$ENV_FILE" ] || do_install
+  # First, so everything below is the new version's script, run once.
+  maybe_pull
+  refuse_unfinished_restore
+  if [ ! -f "$ENV_FILE" ]; then do_install
+  elif settings_given && ! settings_match_env; then
+    [ "$RECONFIGURE" -eq 1 ] || interactive \
+      || die "the settings given are not what .env has, and deploy does not change an existing .env by itself. Nothing was changed. Add --reconfigure to apply them, or leave them out"
+    do_install
+  elif [ "$RECONFIGURE" -eq 1 ] && interactive; then do_install
+  fi
+  # .env has the port from here on: one given but turned down at the prompt is not the one to check.
+  WEB_PORT_OPT=""
   migrate_root_password
   fill_missing_secrets
   check_secrets
-  maybe_pull
   do_preflight || die "preflight failed; fix the [FAIL] lines above"
   # After the pull, so the version is the code being built.
   APP_VERSION=$(app_version); export APP_VERSION
+  backup_before_upgrade
   # A plain `up --build` reuses whatever node and nginx base images are cached, so a server
   # would never get their security patches; --pull checks for newer ones on every deploy.
   step "Build with fresh base images (docker compose build --pull)"
@@ -1008,10 +1122,11 @@ do_deploy() {
   if ! dc up -d --build --remove-orphans --wait --wait-timeout 600; then
     dc ps
     say "Last api log lines:"; dc logs --tail 40 api
+    how_to_go_back
     die "the stack did not become healthy"
   fi
   step "Health through web"
-  health 30 || die "the stack is up but /api/health through web failed; see: deploy.sh logs"
+  health 30 || { how_to_go_back; die "the stack is up but /api/health through web failed; see: deploy.sh logs"; }
   say ""
   say "${C_GREEN}Deployed.${C_OFF} Dashboard: $(site_url)  (a fresh install signs in as admin / admin, then asks for a new password)"
 }
@@ -1020,6 +1135,7 @@ do_status() {
   [ -f "$ENV_FILE" ] || die "not installed here yet (no .env); run: deploy.sh deploy"
   step "Containers ($(project_name))"
   dc ps
+  if unfinished_restore >/dev/null; then bad "$(unfinished_restore)"; return 1; fi
   step "Health"
   if running web; then health 3; else bad "web is not running"; return 1; fi
 }
@@ -1031,8 +1147,22 @@ do_logs() {
   dc "${args[@]}"
 }
 
+# What to do about a restore that did not finish; fails when there is none.
+unfinished_restore() {
+  [ -f "$RESTORE_MARK" ] || return 1
+  printf 'a restore did not finish, so the database is empty or half there and api stays stopped. Put back the state from before it: deploy.sh restore --file %s (or another backup)' "$(cat "$RESTORE_MARK")"
+}
+refuse_unfinished_restore() {
+  if unfinished_restore >/dev/null; then die "$(unfinished_restore)"; fi
+}
+
+# mysqldump writes this line last, so a dump without it was cut short.
+dump_complete() { gzip -dc "$1" 2>/dev/null | tail -n 3 | grep -q 'Dump completed'; }
+
 do_backup() {
   step "Back up the database"
+  # Half a database is no backup, and --keep-days would delete the whole ones to make room for it.
+  refuse_unfinished_restore
   running db || die "db is not running; start the stack first (deploy.sh deploy)"
   local file
   mkdir -p "$BACKUP_DIR" && chmod 700 "$BACKUP_DIR" 2>/dev/null
@@ -1041,7 +1171,7 @@ do_backup() {
   if ! (umask 077; dc exec -T db sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysqldump -uroot --single-transaction --routines --triggers --no-tablespaces '"$DB_NAME" | gzip > "$file"); then
     rm -f "$file"; die "mysqldump failed"
   fi
-  if ! gzip -dc "$file" | tail -n 1 | grep -q 'Dump completed'; then
+  if ! dump_complete "$file"; then
     rm -f "$file"; die "the dump is incomplete; nothing kept"
   fi
   ok "$file ($(du -k "$file" | awk '{print $1}') KB)"
@@ -1093,34 +1223,53 @@ pick_backup() {
   FILE=${files[$((choice - 1))]}
 }
 
+# Ctrl-C, a closed terminal, or the deploy window's Stop, with api down.
+# shellcheck disable=SC2329  # called by the trap in do_restore
+restore_interrupted() {
+  trap - INT TERM HUP
+  if unfinished_restore >/dev/null; then die "stopped: $(unfinished_restore)"; fi
+  die "stopped with the backup restored but api not started; start it with: deploy.sh deploy"
+}
+
 do_restore() {
   step "Restore the database"
   running db || die "db is not running; start the stack first (deploy.sh deploy)"
   [ -n "$FILE" ] || pick_backup
   [ -f "$FILE" ] || die "$FILE does not exist"
   gzip -t "$FILE" 2>/dev/null || die "$FILE is not a readable .sql.gz"
+  dump_complete "$FILE" || die "$FILE is cut short: it does not end with mysqldump's \"Dump completed\" line. Nothing was changed"
   typed_confirm "This replaces the whole $(project_name) database with $FILE: every table, including any the backup does not have."
-  do_backup
-  ok "the current database is saved in $LAST_BACKUP"
+  if [ -f "$RESTORE_MARK" ]; then
+    LAST_BACKUP=$(cat "$RESTORE_MARK")
+    warn "an earlier restore did not finish, so what is there now is not backed up; the state from before it is $LAST_BACKUP"
+  else
+    do_backup
+    ok "the current database is saved in $LAST_BACKUP"
+    printf '%s\n' "$LAST_BACKUP" > "$RESTORE_MARK" || { rm -f "$RESTORE_MARK"; die "cannot write to $BACKUP_DIR (is the disk full?); nothing was changed"; }
+  fi
+  trap restore_interrupted INT TERM HUP
+  say "  api is stopped until this is done; do not close this window."
   dc stop api
   # Into an empty database, so a table the dump lacks (one a later version added) does not survive
   # with rows from after the backup (.scratch/prodtest/resilience.md S5). The temperature user's
   # grant is on the database name and survives the drop; the api's migrations recreate whatever
   # newer tables the dump lacks, empty, when it starts.
   # shellcheck disable=SC2016 # $MYSQL_ROOT_PASSWORD expands inside the db container
+  # A step that fails leaves api stopped: started on half a database, it would make the rest of the tables
+  # empty, with no Devices and the first sign-in's password.
   if ! dc exec -T db sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot -e "DROP DATABASE IF EXISTS \`'"$DB_NAME"'\`; CREATE DATABASE \`'"$DB_NAME"'\`"'; then
-    dc up -d --wait api
-    die "could not empty the database before the restore; put the previous state back with: deploy.sh restore --file $LAST_BACKUP"
+    die "could not empty the database: $(unfinished_restore)"
   fi
   # shellcheck disable=SC2016 # $MYSQL_ROOT_PASSWORD expands inside the db container
   if ! gzip -dc "$FILE" | dc exec -T db sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot '"$DB_NAME"; then
-    dc up -d --wait api
-    die "the restore failed part-way; put the previous state back with: deploy.sh restore --file $LAST_BACKUP"
+    die "the dump did not load: $(unfinished_restore)"
   fi
+  rm -f "$RESTORE_MARK"
   ok "restored $FILE"
   dc up -d --wait api || die "api did not come back healthy; see: deploy.sh logs --service api"
+  trap - INT TERM HUP
   # The restored database knows only the backups before its own; the one just made is the latest.
-  record_backup
+  [ -z "$LAST_BACKUP_AT" ] || record_backup
   health 30
 }
 
@@ -1164,9 +1313,11 @@ do_info() {
 # Asks api, inside its own container, which Devices still report with the previous token: the
 # Admin token comes from api's environment, so it is on no command line. Prints one line per
 # Device ("previous HOSTNAME" or "unheard HOSTNAME") and exits 0 when there are none, 3 otherwise.
+# Exits 4 when api is not running with the previous token at all: it then lists no Devices because it
+# knows of no rotation, not because every board has the new token.
 # Template literals only: no quote characters, which Windows PowerShell 5.1 would mangle on the way.
 # shellcheck disable=SC2016 # JavaScript, run by node inside api
-ROTATION_JS='fetch(`http://127.0.0.1:3001/api/devices/rotation`,{headers:{authorization:`Bearer ${process.env.ADMIN_TOKEN}`}}).then(async(r)=>{if(!r.ok)throw new Error(`GET /api/devices/rotation answered ${r.status}`);const b=await r.json();for(const d of b.previous)console.log(`previous ${d.hostname}`);for(const d of b.unheard)console.log(`unheard ${d.hostname}`);process.exit(b.previous.length+b.unheard.length===0?0:3)}).catch((e)=>{console.error(e.message);process.exit(1)})'
+ROTATION_JS='fetch(`http://127.0.0.1:3001/api/devices/rotation`,{headers:{authorization:`Bearer ${process.env.ADMIN_TOKEN}`}}).then(async(r)=>{if(!r.ok)throw new Error(`GET /api/devices/rotation answered ${r.status}`);const b=await r.json();if(!b.active){process.exit(4)}for(const d of b.previous)console.log(`previous ${d.hostname}`);for(const d of b.unheard)console.log(`unheard ${d.hostname}`);process.exit(b.previous.length+b.unheard.length===0?0:3)}).catch((e)=>{console.error(e.message);process.exit(1)})'
 
 # Recreates whatever the changed .env touches (api for the tokens) and waits for health.
 apply_env() {
@@ -1186,12 +1337,10 @@ do_rotate_device_token() {
   confirm "Generate a new Device token? Boards keep reporting with the current one until --finish." y || die "not rotated; nothing was changed"
   local old
   old=$(env_get DEVICE_TOKEN)
-  env_set DEVICE_TOKEN_PREVIOUS "$old"
-  env_set DEVICE_TOKEN "$(gen_secret)"
+  env_set DEVICE_TOKEN_PREVIOUS "$old" DEVICE_TOKEN "$(gen_secret)"
   ok "DEVICE_TOKEN is new; the old one is DEVICE_TOKEN_PREVIOUS, accepted until --finish"
   if ! apply_env; then
-    env_set DEVICE_TOKEN "$old"
-    env_set DEVICE_TOKEN_PREVIOUS ""
+    env_set DEVICE_TOKEN "$old" DEVICE_TOKEN_PREVIOUS ""
     apply_env
     die "api did not come back with both tokens; .env is back to the old token alone"
   fi
@@ -1225,6 +1374,7 @@ finish_rotation() {
       fi
       typed_confirm "The Devices above stop reporting until they are reflashed with the new token."
       ;;
+    4) die "api is not running with the previous token, so it cannot say which Devices still need it (the rotation was interrupted before api restarted). Nothing was changed. Run deploy.sh deploy, wait a Report interval, and run --finish again" ;;
     *) die "could not read the rotation list from api: $out" ;;
   esac
   env_set DEVICE_TOKEN_PREVIOUS ""
@@ -1302,6 +1452,7 @@ do_uninstall() {
   if [ "$WIPE" -eq 1 ]; then
     typed_confirm "This deletes the $(project_name) database volume for good. Back up first if in doubt."
     dc down -v --rmi local --remove-orphans || die "docker compose down failed"
+    rm -f "$RESTORE_MARK"
     ok "containers, built images, and the database volume removed"
   else
     dc down --rmi local --remove-orphans || die "docker compose down failed"

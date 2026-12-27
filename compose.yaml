@@ -110,7 +110,9 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 20s
+      # Migrations run before api listens, and a big one takes minutes on a small server. A start that
+      # goes well is healthy at its first check all the same.
+      start_period: 300s
     logging: *logging
 
   web:

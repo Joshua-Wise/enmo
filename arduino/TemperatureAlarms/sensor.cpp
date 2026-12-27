@@ -105,16 +105,42 @@ static bool readOnce(float& tempF, float& humidity, bool /* again */) {
 
 #endif
 
+// The server refuses a Reading outside these (backend/src/routes/readings.ts), and a refused board would
+// look Offline when it is its sensor that failed.
+static const float MIN_TEMP_F = -40;
+static const float MAX_TEMP_F = 200;
+
+static bool plausible(float tempF, float humidity) {
+  if (tempF < MIN_TEMP_F || tempF > MAX_TEMP_F || humidity < 0 || humidity > 100) return false;
+  // A DHT line held low reads as all zero bits, whose checksum is right: 32 F and 0 %. Neither DHT
+  // measures 0 % in a building; the SHT31's answer carries a real CRC.
+  return !SENSOR_IS_DHT || humidity > 0;
+}
+
+// One read, and why it failed on serial: NaN, or the values that cannot be.
+static bool readGood(float& tempF, float& humidity, bool again, const __FlashStringHelper* then) {
+  const bool answered = readOnce(tempF, humidity, again);
+  if (answered && plausible(tempF, humidity)) return true;
+  Serial.print(F("sensor: read failed ("));
+  if (answered) {
+    Serial.print(tempF, 1);
+    Serial.print(F(" F, "));
+    Serial.print(humidity, 0);
+    Serial.print(F(" % cannot be"));
+  } else {
+    Serial.print(F("NaN"));
+  }
+  Serial.print(F("), "));
+  Serial.println(then);
+  return false;
+}
+
 bool sensorRead(Sample& out) {
   float tempF;
   float humidity;
-  if (!readOnce(tempF, humidity, false)) {
-    Serial.println(F("sensor: read failed (NaN), trying once more"));
+  if (!readGood(tempF, humidity, false, F("trying once more"))) {
     delay(RETRY_AFTER_MS);
-    if (!readOnce(tempF, humidity, true)) {
-      Serial.println(F("sensor: read failed (NaN), sample skipped"));
-      return false;
-    }
+    if (!readGood(tempF, humidity, true, F("sample skipped"))) return false;
   }
   out.tempF = tempF;
   out.humidity = humidity;

@@ -1,10 +1,13 @@
 /**
  * Server-Sent Events to open dashboards (docs/adr/0001). One in-process set of connected
  * responses: the backend runs as a single process, so a Reading that arrives anywhere is
- * seen by every browser. A heartbeat comment keeps proxies from closing an idle stream;
- * reconnecting after a drop is the browser's EventSource doing what it does by default.
+ * seen by every browser. A heartbeat keeps proxies from closing an idle stream, and is a message, not
+ * a comment, so the page sees it too: a browser is told of a stream that closes, never of one that has
+ * gone silent because the host or the network between them died (use-reading-stream.ts times it).
+ * Reconnecting after a drop is the browser's EventSource doing what it does by default.
  * Every message is unnamed, its `data` a JSON object whose `type` says what it is: a `reading`,
- * a `fault` report, an `incident`, or `firmware`, a signal that firmware status can have changed.
+ * a `fault` report, an `incident`, `firmware`, a signal that firmware status can have changed, or a
+ * `heartbeat`.
  * A stopping server ends every stream, telling the browser to come back in 2 s (shutdown.ts).
  * Opening one needs a session or the Admin token (auth.ts); a stream opened by a session closes
  * when that session ends (sessions.ts), and the browser's reconnect is then refused.
@@ -111,8 +114,13 @@ export interface FirmwareEvent {
   type: 'firmware';
 }
 
+/** The stream is alive, and nothing else: sent every `heartbeatMs`. */
+export interface HeartbeatEvent {
+  type: 'heartbeat';
+}
+
 /** Every message the stream carries, told apart by `type`. */
-export type StreamEvent = ReadingEvent | FaultEvent | IncidentEvent | FirmwareEvent;
+export type StreamEvent = ReadingEvent | FaultEvent | IncidentEvent | FirmwareEvent | HeartbeatEvent;
 
 /** Whose a stream is: the session that opened it (auth.ts leaves it in res.locals.session). None for the Admin token. */
 export interface StreamOwner {
@@ -145,7 +153,7 @@ export interface Broadcaster {
 }
 
 export interface BroadcasterOptions {
-  /** How often to send a heartbeat comment. Under most proxies' idle timeout. */
+  /** How often to send a heartbeat. Under most proxies' idle timeout, and the page's SILENT_AFTER_MS (frontend/src/lib/streamSilence.ts). */
   heartbeatMs?: number;
   /** Streams one address may hold open; past it, 429. */
   maxStreamsPerAddress?: number;
@@ -188,9 +196,7 @@ export function createBroadcaster({
   // The timer runs only while someone is listening, so an idle server holds no timer at all.
   const startHeartbeat = () => {
     if (heartbeat !== undefined) return;
-    heartbeat = setInterval(() => {
-      for (const res of clients.keys()) res.write(': heartbeat\n\n');
-    }, heartbeatMs);
+    heartbeat = setInterval(() => broadcast({ type: 'heartbeat' }), heartbeatMs);
     heartbeat.unref();
   };
   const stopHeartbeatIfIdle = () => {

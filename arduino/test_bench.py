@@ -90,13 +90,18 @@ class BinaryStaleness(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.sketch)
         for name in ("TemperatureAlarms.ino", "config.h", "network.cpp"):
             self._write(name, when=1000)
+        self._write("version.h", when=1000, content=b"#pragma once\n\n#define FIRMWARE_VERSION 13\n")
         self.binary = os.path.join(self.sketch, "build", "esp8266.esp8266.nodemcuv2", "TemperatureAlarms.ino.bin")
 
-    def _write(self, name, when):
+    IMAGE = b"\xe9\x00TA-FIRMWARE-VERSION=13\x00update: on, signed builds only, hourly\x00"
+
+    def _write(self, name, when, content=None):
+        if content is None:
+            content = self.IMAGE if name.endswith(".bin") else b"x"
         path = os.path.join(self.sketch, name)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w") as handle:
-            handle.write("x")
+        with open(path, "wb") as handle:
+            handle.write(content)
         os.utime(path, (when, when))
         return path
 
@@ -116,6 +121,25 @@ class BinaryStaleness(unittest.TestCase):
         self.assertIn("config.h", problem)
         self.assertIn("older", problem)
 
+    def test_a_binary_built_without_the_signing_key_is_refused_before_any_board(self):
+        self._write(self.binary, when=2000, content=self.IMAGE.replace(b"update: on, signed builds only, hourly", b"update: off, this build is not signed"))
+        problem = bench.binary_problem(self.binary, self.sketch)
+        self.assertIn("over the air", problem)
+        self.assertIn("public.key", problem)
+
+    def test_a_binary_of_another_firmware_version_is_refused(self):
+        self._write(self.binary, when=2000, content=self.IMAGE.replace(b"=13", b"=12"))
+        problem = bench.binary_problem(self.binary, self.sketch)
+        self.assertIn("firmware 12", problem)
+        self.assertIn("13", problem)
+
+    def test_a_binary_with_no_version_is_refused(self):
+        self._write(self.binary, when=2000, content=b"something else")
+        self.assertIn("no version", bench.binary_problem(self.binary, self.sketch))
+
+    def test_the_version_is_read_from_this_repo_s_own_sketch(self):
+        self.assertGreaterEqual(bench.sketch_version(), 13)
+
     def test_default_binary_is_the_newest_export_under_build(self):
         older = self._write(os.path.join("build", "a", "TemperatureAlarms.ino.bin"), when=2000)
         newer = self._write(os.path.join("build", "b", "TemperatureAlarms.ino.bin"), when=3000)
@@ -127,23 +151,29 @@ class BinaryStaleness(unittest.TestCase):
         self.assertEqual(bench.default_binary(self.sketch), expected)
 
 
-def boot_log(hostname="ESP_7AED5B", wifi=True, sensor="sensor: 72.5 F, 45 %", report="report: 201 created", device=True):
+def boot_log(hostname="ESP_7AED5B", wifi=True, sensor="sensor: 72.5 F, 45 %", report="report: 201 created", device=True, update="update: on, signed builds only, hourly", version=13):
+    """A boot as firmware 13 prints it; `report` may be a list, one for each interval."""
     lines = ["Temperature Alarms Device", "wifi: connecting to closet-net", "......"]
     if wifi:
-        lines.append("wifi: connected, IP 10.1.2.3, hostname ESP-7AED5B")
+        lines.append("wifi: connected to closet-net, IP 10.1.2.3, hostname ESP-7AED5B")
     else:
         lines.append("wifi: not connected yet, will keep trying")
     if device:
         lines.append(f"device: {hostname} (register this hostname in Settings)")
     lines.append("report: every 30 s to http://alarms.local/api/readings")
+    lines.append(f"firmware: TA-FIRMWARE-VERSION={version}")
+    if update:
+        lines.append(update)
     if wifi:
-        lines += [sensor, report, sensor, report]
+        lines += [f"update: none newer for {hostname} (running {version})", "sensor: DHT11 on GPIO 4"]
+        for each in report if isinstance(report, list) else [report, report]:
+            lines += [sensor, each]
     return lines
 
 
 class SerialVerdict(unittest.TestCase):
-    def judge(self, lines, first_board=False, hostname="ESP_7AED5B"):
-        return bench.judge(lines, hostname, first_board=first_board)
+    def judge(self, lines, first_board=False, hostname="ESP_7AED5B", server_proven=False):
+        return bench.judge(lines, hostname, first_board=first_board, server_proven=server_proven, version=13)
 
     def test_pass(self):
         verdict = self.judge(boot_log())
@@ -190,9 +220,48 @@ class SerialVerdict(unittest.TestCase):
         self.assertEqual(verdict.kind, "STOP")
         self.assertIn("server", verdict.reason)
 
+    def test_one_failed_report_then_an_accepted_one_is_a_pass(self):
+        for first in ("report: failed, connection failed", "report: 502 Bad Gateway", 'report: 404 {"error":"No device"}'):
+            with self.subTest(first=first):
+                self.assertEqual(self.judge(boot_log(report=[first, "report: 201 created"])).kind, "PASS")
+
+    def test_report_failed_is_this_board_s_fault_once_another_was_accepted(self):
+        verdict = self.judge(boot_log(report="report: failed, connection failed"), server_proven=True)
+        self.assertEqual((verdict.kind, verdict.reason), ("FAIL", "report failed"))
+
+    def test_404_stops_the_batch_since_the_board_was_just_registered(self):
+        verdict = self.judge(boot_log(report='report: 404 {"error":"No device with hostname ESP_7AED5B"}'), server_proven=True)
+        self.assertEqual(verdict.kind, "STOP")
+        self.assertIn("SERVER_URL", verdict.reason)
+
+    def test_a_server_fault_stops_the_batch_and_never_fails_the_board(self):
+        for status in ("500", "502", "503"):
+            with self.subTest(status=status):
+                verdict = self.judge(boot_log(report=f"report: {status} Bad"), server_proven=True)
+                self.assertEqual(verdict.kind, "STOP")
+                self.assertIn(status, verdict.reason)
+
     def test_another_report_status_is_fail_with_that_status(self):
-        verdict = self.judge(boot_log(report='report: 404 {"error":"No device with hostname ESP_7AED5B"}'))
-        self.assertEqual((verdict.kind, verdict.reason), ("FAIL", "report 404"))
+        verdict = self.judge(boot_log(report='report: 429 {"error":"Too many Readings"}'))
+        self.assertEqual((verdict.kind, verdict.reason), ("FAIL", "report 429"))
+
+    def test_a_build_with_updates_off_stops_the_batch_even_when_its_reading_is_accepted(self):
+        verdict = self.judge(boot_log(update="update: off, this build is not signed (no public.key in the sketch folder)"))
+        self.assertEqual(verdict.kind, "STOP")
+        self.assertIn("public.key", verdict.reason)
+
+    def test_no_update_line_is_not_a_pass(self):
+        verdict = self.judge(boot_log(update=None))
+        self.assertEqual((verdict.kind, verdict.reason), ("FAIL", "no update line on serial"))
+
+    def test_another_firmware_version_on_serial_is_fail(self):
+        verdict = self.judge(boot_log(version=12))
+        self.assertEqual((verdict.kind, verdict.reason), ("FAIL", "serial says firmware 12, not 13"))
+
+    def test_a_board_that_took_a_newer_release_at_boot_passes_once_it_reports(self):
+        downloading = boot_log()[:8] + ["update: a newer build offered, downloading", "update: installed, restarting"]
+        self.assertEqual(self.judge(downloading + boot_log(version=14)).kind, "PASS")
+        self.assertIn("plug it in again", self.judge(downloading).reason)
 
     def test_no_report_within_the_window_is_fail(self):
         lines = boot_log()[:-4] + ["sensor: 72.5 F, 45 %"]
@@ -201,9 +270,9 @@ class SerialVerdict(unittest.TestCase):
     def test_decisive_lines_end_the_read_early(self):
         self.assertTrue(bench.is_decisive("report: 201 created"))
         self.assertTrue(bench.is_decisive("report: 401 {}"))
-        self.assertTrue(bench.is_decisive("report: failed, connection refused"))
-        self.assertFalse(bench.is_decisive("sensor: read failed (NaN), sample skipped"))
-        self.assertFalse(bench.is_decisive("report: 404 {}"))
+        self.assertTrue(bench.is_decisive("update: off, this build is not signed"))
+        for line in ("report: failed, connection refused", "report: 404 {}", "report: 502 ", "sensor: read failed (NaN), sample skipped"):
+            self.assertFalse(bench.is_decisive(line), line)
 
 
 class FakeTools:
@@ -405,6 +474,44 @@ class OneBoard(unittest.TestCase):
         self.assertEqual(result.verdict.kind, "ERROR")
         self.assertEqual(result.line(), "COM7  row 6  ESP_7AED5B  registered  not flashed  ERROR esptool failed at 460800")
 
+    def test_a_board_swapped_between_the_two_attempts_is_not_flashed_under_the_first_one_s_name(self):
+        tools = FakeTools(failing_bauds={921600})
+        macs = iter(["EC:FA:BC:7A:ED:5B", "5C:CF:7F:12:34:AB"])
+        tools.read_mac = lambda port: next(macs)
+        result = self.run_board(tools)
+        self.assertEqual([baud for _, _, baud in tools.flashed], [921600])
+        self.assertEqual((result.flashed, result.verdict.kind), ("not flashed", "ERROR"))
+        self.assertIn("swapped", result.verdict.reason)
+
+    def failed_report(self, transport):
+        server = bench.Server("http://alarms.local", "tok", transport)
+        tools = FakeTools(lines=boot_log(report="report: failed, connection failed"))
+        return bench.check_board("COM7", tools, server, self.inventory, "/bin/fw.bin", 7, is_first_board=lambda: False, is_server_proven=lambda: True)
+
+    def test_a_failed_report_is_the_board_s_while_the_server_still_answers_the_laptop(self):
+        self.assertEqual(str(self.failed_report(FakeTransport()).verdict), "FAIL report failed")
+
+    def test_a_server_that_died_mid_batch_stops_it_and_leaves_tested_alone(self):
+        class Dying(FakeTransport):
+            def __call__(self, method, url, body, token):
+                if url.endswith("/api/health"):
+                    raise bench.BenchError("refused")
+                return super().__call__(method, url, body, token)
+
+        self.assertEqual(self.failed_report(Dying()).verdict.kind, "STOP")
+        self.assertTrue(self.sheet_lines()[5].startswith('12,ESP_7AED5B,EC:FA:BC:7A:ED:5B,,,TRUE,"STOP '))
+
+    def test_a_sheet_excel_saved_in_another_encoding_or_with_a_renamed_column_keeps_the_verdict(self):
+        for content in ("ID,HOSTNAME,MAC,NOTE\r\n1,ESP_21A8EB,EC:FA:BC:21:A8:EB,Pe\u00f1a\r\n".encode("latin-1"), b"ID,HOSTNAME,Address\r\n1,ESP_21A8EB,EC:FA:BC:21:A8:EB\r\n"):
+            with self.subTest(content=content):
+                with open(self.sheet, "wb") as handle:
+                    handle.write(content)
+                result = self.run_board(FakeTools())
+                self.assertEqual((result.verdict.kind, result.hostname), ("PASS", "ESP_7AED5B"))
+                self.assertIn("sheet not updated", result.verdict.reason)
+                with open(self.sheet, "rb") as handle:
+                    self.assertEqual(handle.read(), content)
+
     def test_a_port_esptool_cannot_talk_to_is_an_error_row(self):
         result = self.run_board(FakeTools(mac_error="esptool could not connect"))
         self.assertEqual(result.line(), "COM7  -  -  -  -  ERROR esptool could not connect")
@@ -516,6 +623,32 @@ class WatcherRun(unittest.TestCase):
         watcher = self.watcher(tools, polls=[[], ["COM7"]] + [["COM7"]] * 50)
         self.assertEqual(watcher.run(), 1)
         self.assertIn("WiFi", watcher.stop_reason)
+
+    def test_a_log_that_is_open_in_excel_still_prints_the_verdict(self):
+        tools = PerPortTools({"COM7": {"mac": "EC:FA:BC:7A:ED:5B", "lines": boot_log()}})
+        watcher = self.watcher(tools, polls=[[], ["COM7"], ["COM7"]])
+        said = []
+        watcher.say = said.append
+
+        def locked(row):
+            raise PermissionError("in use")
+
+        watcher.log.append = locked
+        self.assertEqual(watcher.run(), 0)
+        self.assertIn("COM7  row 6  ESP_7AED5B  registered  flashed  PASS", said)
+        self.assertTrue(any("not in the log" in line for line in said))
+
+    def test_once_a_board_was_accepted_a_failed_report_only_fails_that_board(self):
+        tools = PerPortTools({
+            "COM7": {"mac": "EC:FA:BC:7A:ED:5B", "lines": boot_log()},
+            "COM9": {"mac": "5C:CF:7F:12:34:AB", "lines": boot_log(hostname="ESP_1234AB", report="report: failed, connection failed")},
+        })
+        def com7_finishes():
+            for thread in watcher._threads:
+                thread.join()
+
+        watcher = self.watcher(tools, polls=[[], ["COM7"], ["COM7"], com7_finishes, ["COM7", "COM9"], ["COM7", "COM9"]])
+        self.assertEqual(watcher.run(), 0)
 
     def test_a_board_that_did_not_boot_does_not_count_as_the_first_board(self):
         tools = PerPortTools({

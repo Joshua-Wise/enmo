@@ -11,6 +11,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardFooter, CardHeader } from '@/components/ui/card';
 import { useLanded } from '@/hooks/use-landed';
+import { useOnScreen } from '@/hooks/use-on-screen';
 import { headingScope, morphTo, type HistorySeed } from '@/lib/card-morph';
 import { levelLook, levelRank, worstCondition } from '@/lib/conditions';
 import { formatStaleAge, hasSensorFault } from '@/lib/faultReport';
@@ -40,6 +41,8 @@ interface MeasureProps {
   unit: string;
   size: 'lg' | 'md';
   dimmed: boolean;
+  /** Off screen the digits change in place: a roll no one sees still costs the page a style pass every frame. */
+  animated: boolean;
 }
 
 /** A digit rolling to a new Reading: brisk and decelerating, so it settles before the eye leaves it. */
@@ -50,7 +53,7 @@ const SPIN = { duration: 400, easing: EASE_OUT_EXPO_CSS };
  * rolling digit stays inside its own line and never crosses the label above. The temperature's
  * unit is half the figure, as in History's header, so the two line up when the readout travels there.
  */
-function Measure({ label, value, unit, size, dimmed }: MeasureProps) {
+function Measure({ label, value, unit, size, dimmed, animated }: MeasureProps) {
   return (
     <div className="min-w-0">
       <p className="text-xs text-muted-foreground">{label}</p>
@@ -66,7 +69,7 @@ function Measure({ label, value, unit, size, dimmed }: MeasureProps) {
           <span aria-label={`No ${label.toLowerCase()} reading`}>—</span>
         ) : (
           <>
-            <NumberFlow value={value} spinTiming={SPIN} />
+            <NumberFlow value={value} spinTiming={SPIN} animated={animated} />
             <span className={cn('font-medium text-muted-foreground', size === 'lg' ? 'text-[0.5em]' : 'text-lg xl:text-xl')}>{unit}</span>
           </>
         )}
@@ -149,6 +152,7 @@ export function DeviceCard({ device, secondsSinceReading, secondsSinceReport, an
   const worst = worstCondition(conditions);
   const reduced = useReducedMotion();
   const cardRef = useRef<HTMLDivElement>(null);
+  const onScreen = useOnScreen(cardRef);
   const navigate = useNavigate();
   const location = useLocation();
 
@@ -261,8 +265,8 @@ export function DeviceCard({ device, secondsSinceReading, secondsSinceReport, an
         ) : (
           <div className="space-y-2">
             <div className="flex items-end justify-between gap-6">
-              <Measure label="Temperature" value={latestReading.tempF} unit="°F" size="lg" dimmed={!online || fault} />
-              <Measure label="Humidity" value={latestReading.humidity} unit="%" size="md" dimmed={!online || fault} />
+              <Measure label="Temperature" value={latestReading.tempF} unit="°F" size="lg" dimmed={!online || fault} animated={onScreen} />
+              <Measure label="Humidity" value={latestReading.humidity} unit="%" size="md" dimmed={!online || fault} animated={onScreen} />
             </div>
             {/* Kept, greyed, with its age: what the closet was doing when the sensor stopped answering. */}
             {fault && secondsSinceReading !== null && (

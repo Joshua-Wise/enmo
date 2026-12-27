@@ -9,7 +9,7 @@ One NodeMCU board with a sensor (a DHT11, DHT22, or SHT31, chosen when its firmw
 _Avoid_: Sensor, node, board, table
 
 **Fallback network**:
-The second WiFi network a board's firmware may name (`WIFI_SSID_2`), joined when the first cannot be: the board tries the two in turn and stays on whichever joined until it drops. From firmware 7 the board says which network it is on with every report. A Device on its fallback network shows a note on its card and Settings names the network, but it is not a Condition: no Incident, no Notification. Moving closets to a new network over the air goes through it: a build whose fallback is the new network, then one that makes it the first.
+The second WiFi network a board's firmware may name (`WIFI_SSID_2`), joined when the first cannot be: the board tries the two in turn and stays on whichever joined until it drops or, from firmware 13, until the server has given no answer over it for some minutes. From firmware 7 the board says which network it is on with every report. A Device on its fallback network shows a note on its card and Settings names the network, but it is not a Condition: no Incident, no Notification. Moving closets to a new network over the air goes through it: a build whose fallback is the new network, then one that makes it the first.
 _Avoid_: Backup network, secondary SSID, failover
 
 **Reading**:
@@ -110,7 +110,7 @@ An email on the month just ended, sent to the default list (`NOTIFY_TO`), never 
 _Avoid_: Digest, summary, newsletter, statement
 
 **Bench**:
-The holding Campus (shortcode `BENCH`) a Device is registered under between flashing and installation, whatever its bench verdict: a board that failed its check stays registered there too, and the inventory sheet's `TESTED` column says which passed. A Device on the Bench is expected to be Offline until it is moved to its real Campus and Closet.
+The holding Campus (shortcode `BENCH`) a Device is registered under between flashing and installation, whatever its bench verdict: a board that failed its check stays registered there too, and the inventory sheet's `TESTED` column says which passed. A Device on the Bench is expected to be Offline until it is moved to its real Campus and Closet; from that move on it is an alarm like any other, so move it once it is installed and reporting.
 _Avoid_: Staging, spare, inventory (that is the spreadsheet of boards, not a place)
 
 **Operator**:

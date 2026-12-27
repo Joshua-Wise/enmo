@@ -36,8 +36,8 @@ Used by `/wayfinder`. The **map** is a file with one **child** file per ticket.
 
 ## GitHub issues
 
-The `.scratch/` file stays the source of truth; GitHub issues mirror the tickets the owner still has to decide or that are open, so they show on GitHub and PRs can reference them.
+The `.scratch/` file stays the source of truth; GitHub issues mirror the tickets the owner still has to decide or that are open, so they show on GitHub and PRs can reference them. Every pull request must link an issue (CONTRIBUTING.md), so work without a ticket gets an issue first, from the Bug or Performance template.
 
 - A ticket with an issue carries a `**GitHub:** #N` line under its `Status:` line.
 - The issue carries the triage label (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`) and an `area:` label (`area:notifications`, `area:reporting`, `area:firmware`, `area:operations`).
-- A PR that builds the ticket says `Closes #N` in its body; close the issue by hand if the PR does not target `master`.
+- A PR that builds the ticket says `Closes #N` (or `Part of #N`) in its body; the `Linked issue` check fails one that names no issue. Close the issue by hand if the PR does not target `master`.

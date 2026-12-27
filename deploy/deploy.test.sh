@@ -71,13 +71,23 @@ case "$*" in
   "compose version --short") echo "2.30.0"; exit 0 ;;
   "info --format {{.OSType}}") echo "linux"; exit 0 ;;
   *"volume ls"*) cat "$FAKE_DIR/volumes" 2>/dev/null; exit 0 ;;
+  "info") exit "$(cat "$FAKE_DIR/info.rc" 2>/dev/null || echo 0)" ;;
+  "inspect --format"*) cat "$FAKE_DIR/installed.env" 2>/dev/null; exit 0 ;;
+  *" up -d --build"*) exit "$(cat "$FAKE_DIR/up.rc" 2>/dev/null || echo 0)" ;;
   *"compose"*" config"*) echo "name: ta-test"; exit 0 ;;
   *"compose"*" ps "*) echo "c0ffee"; exit 0 ;;
   *"exec -T api node dist/firmwareCli.js"*) { echo "--- $*"; cat; } >> "$FAKE_DIR/fw.stdin"; cat "$FAKE_DIR/fw.out" 2>/dev/null; exit "$(cat "$FAKE_DIR/fw.rc" 2>/dev/null || echo 0)" ;;
   *"exec -T api node dist/userCli.js"*) { echo "--- $*"; cat; } >> "$FAKE_DIR/user.stdin"; exit 0 ;;
   *"exec -T api node -e"*) cat "$FAKE_DIR/rotation.out" 2>/dev/null; exit "$(cat "$FAKE_DIR/rotation.rc" 2>/dev/null || echo 0)" ;;
+  *"exec -T db sh -c"*"DROP DATABASE"*) exit "$(cat "$FAKE_DIR/drop.rc" 2>/dev/null || echo 0)" ;;
   *"exec -T db sh -c"*"mysqldump"*) printf -- '-- dump\n-- Dump completed\n'; exit 0 ;;
-  *"exec -T db sh -c"*) { echo "--- $*"; cat; } >> "$FAKE_DIR/db.stdin"; exit "$(cat "$FAKE_DIR/db.rc" 2>/dev/null || echo 0)" ;;
+  *"exec -T db sh -c"*)
+    { echo "--- $*"; cat; } >> "$FAKE_DIR/db.stdin"
+    if tail -n 5 "$FAKE_DIR/db.stdin" | grep -q "an older dump"; then
+      [ -e "$FAKE_DIR/load.fails" ] && exit 1
+      [ -e "$FAKE_DIR/load.hangs" ] && { touch "$FAKE_DIR/loading"; sleep 30; }
+    fi
+    exit "$(cat "$FAKE_DIR/db.rc" 2>/dev/null || echo 0)" ;;
 esac
 exit 0
 FAKE
@@ -91,7 +101,7 @@ run_fake() { (cd "$repo" && PATH="$bin:$PATH" bash deploy/deploy.sh "$@" --yes 2
 renv() { grep -E "^$1=" "$repo/.env" | tail -n 1 | cut -d= -f2-; }
 set_env() { sed -i "s/^$1=.*/$1=$2/" "$repo/.env"; }
 hex64() { printf '%s' "$1" | grep -Eq '^[0-9a-f]{64}$'; }
-reset_fake() { rm -f "$work/docker.log" "$work/db.stdin" "$work/rotation.out" "$work/rotation.rc" "$work/db.rc" "$work/volumes" "$work/build.env"; }
+reset_fake() { rm -f "$work/docker.log" "$work/db.stdin" "$work/rotation.out" "$work/rotation.rc" "$work/db.rc" "$work/volumes" "$work/build.env" "$work/info.rc" "$work/installed.env" "$work/up.rc" "$work/drop.rc" "$work/load.fails" "$work/load.hangs"; }
 
 # install: four secrets from the CSPRNG, all different; info masks every one of them.
 reset_fake
@@ -288,6 +298,26 @@ set_env DEVICE_TOKEN_PREVIOUS "$old"
 reset_fake; echo 'GET /api/devices/rotation answered 500' > "$work/rotation.out"; echo 1 > "$work/rotation.rc"
 out=$(run_fake rotate-device-token --finish) && fail "finish with api failing: exit 0"
 [ "$(renv DEVICE_TOKEN_PREVIOUS)" = "$old" ] || fail "finish with api failing: cleared"
+# api running without the previous token (the rotation was cut short before it restarted): its empty
+# list says nothing, so nothing is cleared, not even with --force.
+for force in "" "--force --confirm ta-test"; do
+  reset_fake; echo 4 > "$work/rotation.rc"
+  # shellcheck disable=SC2086 # $force is a list of arguments
+  out=$(run_fake rotate-device-token --finish $force) && fail "finish after an interrupted rotation $force: exit 0"
+  [ "$(renv DEVICE_TOKEN_PREVIOUS)" = "$old" ] || fail "finish after an interrupted rotation $force: the boards' token was cleared"
+  printf '%s' "$out" | grep -q 'deploy.sh deploy' || fail "finish after an interrupted rotation $force: no way on: $out"
+  grep -q ' up -d' "$work/docker.log" && fail "finish after an interrupted rotation $force: the stack was recreated"
+done
+# What api is asked, against each answer it can give; both scripts ask the same.
+rotation_js=$(sed -n "s/^ROTATION_JS='\(.*\)'\$/\1/p" "$repo/deploy/deploy.sh")
+[ -n "$rotation_js" ] || fail "ROTATION_JS not found in deploy.sh"
+[ "$(sed -n "s/^\$RotationJs = '\(.*\)'.*/\1/p" "$here/deploy.ps1" | tr -d '\r')" = "$rotation_js" ] || fail "deploy.ps1 asks api for the rotation differently from deploy.sh"
+if command -v node >/dev/null; then
+  rotation_rc() { local rc=0; node -e "globalThis.fetch=async()=>({ok:true,json:async()=>($1)});$rotation_js" >/dev/null 2>&1 || rc=$?; echo "$rc"; }
+  [ "$(rotation_rc '{active:false,previous:[],unheard:[]}')" = 4 ] || fail "rotation: api without the previous token is not told apart"
+  [ "$(rotation_rc '{active:true,previous:[],unheard:[]}')" = 0 ] || fail "rotation: a finished list is not 0"
+  [ "$(rotation_rc '{active:true,previous:[],unheard:[{hostname:"ESP_00000A"}]}')" = 3 ] || fail "rotation: a Device left is not 3"
+fi
 set_env DEVICE_TOKEN_PREVIOUS ""
 
 # An install from before DB_ROOT_PASSWORD (its volume made by master): install leaves root's password
@@ -320,7 +350,7 @@ grep -q 'mysqldump' "$work/docker.log" || fail "legacy deploy: no backup before 
 # And once moved over, deploy leaves it alone.
 reset_fake; echo ta-test_db-data > "$work/volumes"
 out=$(run_fake deploy --no-pull) || fail "deploy after the move: exit $?: $out"
-[ -e "$work/db.stdin" ] && fail "deploy after the move: ran SQL again"
+grep -q 'ALTER USER' "$work/db.stdin" 2>/dev/null && fail "deploy after the move: moved root again"
 [ "$(renv DB_ROOT_PASSWORD)" = "$root" ] || fail "deploy after the move: DB_ROOT_PASSWORD changed"
 
 # backup: once the dump is complete, its time, name and size go to api's database for Settings,
@@ -370,7 +400,148 @@ version=$(git -C "$repo" log -1 --format='%h %cd' --date=short)
 reset_fake
 run_fake deploy --no-pull > /dev/null || fail "deploy: exit $?"
 [ "$(sort -u "$work/build.env")" = "APP_VERSION=$version" ] || fail "deploy: built with $(sort -u "$work/build.env"), not APP_VERSION=$version"
+
+# deploy backs the database up before a new version starts on it, and says how to go back if that fails.
+dumps() { find "$repo/backups" -name '*.sql.gz' 2>/dev/null | wc -l | tr -d ' '; }
+upgrade_from() { reset_fake; rm -rf "$repo/backups"; echo ta-test_db-data > "$work/volumes"; printf 'PATH=/bin\nAPP_VERSION=%s\n' "$1" > "$work/installed.env"; }
+upgrade_from 'abc1234 2026-01-01'
+out=$(run_fake deploy --no-pull) || fail "upgrade: exit $?: $out"
+[ "$(dumps)" -eq 1 ] || fail "upgrade: $(dumps) backups, not 1"
+[ "$(grep -n mysqldump "$work/docker.log" | head -n 1 | cut -d: -f1)" -lt "$(grep -n ' up -d --build' "$work/docker.log" | head -n 1 | cut -d: -f1)" ] || fail "upgrade: backed up after the new version started"
+upgrade_from "$version"
+out=$(run_fake deploy --no-pull) || fail "deploy of the same version: exit $?: $out"
+[ "$(dumps)" -eq 0 ] || fail "deploy of the same version: made a backup"
+upgrade_from 'abc1234 2026-01-01'
+out=$(run_fake deploy --no-pull --no-backup) || fail "upgrade --no-backup: exit $?: $out"
+[ "$(dumps)" -eq 0 ] || fail "upgrade --no-backup: made a backup"
+upgrade_from 'abc1234 2026-01-01'; echo 1 > "$work/up.rc"
+out=$(run_fake deploy --no-pull) && fail "upgrade that does not start: exit 0"
+{ printf '%s' "$out" | grep -q 'git checkout abc1234 && deploy/deploy.sh deploy --no-pull' && printf '%s' "$out" | grep -q 'before this deploy: backups/ta-test_'; } || fail "upgrade that does not start: no way back: $out"
+reset_fake; rm -rf "$repo/backups"
+out=$(run_fake deploy --no-pull) || fail "first deploy: exit $?: $out"
+[ "$(dumps)" -eq 0 ] || fail "first deploy: backed up a database that is not there"
 rm -rf "$repo/.git"
+
+# .env is rewritten whole or not at all. A link stays a link, and no temp file is left.
+cp -p "$repo/.env" "$work/env.kept"
+mv "$repo/.env" "$work/linked.env"; ln -s "$work/linked.env" "$repo/.env"
+out=$(run_fake install --reconfigure --set HOT_WARNING_F=83) || fail "set through a link: exit $?: $out"
+{ [ -L "$repo/.env" ] && [ "$(renv HOT_WARNING_F)" = 83 ]; } || fail "set through a link: the link was replaced, or the value not written"
+rm "$repo/.env"; cp -p "$work/env.kept" "$repo/.env"
+[ -z "$(find "$repo" "$work" -maxdepth 1 -name '*.env.??????')" ] || fail "a temp file was left beside .env"
+# With no room left on the disk: refused, saying so, and .env is byte for byte as it was. Linux can mount a
+# small filesystem for this in a user namespace; skipped where it cannot.
+if unshare -rm true 2>/dev/null; then
+  mkdir -p "$work/small"
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  out=$(ENV_SET="$(sed -n '/^env_set() {/,/^}/p' "$here/deploy.sh")" unshare -rm bash -c '
+    mount -t tmpfs -o size=64k tmpfs "$1" && cd "$1" && cp "$2" .env || exit 90
+    cat /dev/zero > filler 2>/dev/null
+    eval "$ENV_SET"; die() { echo "Error: $*"; exit 1; }
+    ENV_FILE=.env
+    (env_set DEVICE_TOKEN_PREVIOUS old DEVICE_TOKEN new) 2>/dev/null; echo "rc=$?"
+    cmp .env "$2" && echo unchanged; echo "files: $(ls -A | sort | xargs)"
+  ' _ "$work/small" "$work/env.kept" 2>&1)
+  for want in 'rc=1' 'unchanged' 'disk full' 'files: .env filler'; do
+    printf '%s' "$out" | grep -qF "$want" || fail "a full disk: no '$want': $out"
+  done
+else echo "skipped: no user namespaces here, so a full disk was not tried"; fi
+
+# Secrets an existing database was made with are lost, not new: refused, and nothing written.
+for k in DB_PASSWORD DEVICE_TOKEN; do
+  reset_fake; echo ta-test_db-data > "$work/volumes"
+  set_env "$k" ""; cp "$repo/.env" "$work/env.before"
+  for action in install "deploy --no-pull"; do
+    # shellcheck disable=SC2086 # an action and its flag
+    out=$(run_fake $action) && fail "$action with $k lost: exit 0"
+    cmp -s "$repo/.env" "$work/env.before" || fail "$action with $k lost: .env changed"
+    printf '%s' "$out" | grep -q 'If .env is lost' || fail "$action with $k lost: no way on: $out"
+  done
+  # Docker not answering: there is no telling, so the same.
+  reset_fake; echo 1 > "$work/info.rc"
+  out=$(run_fake install) && fail "install with $k lost and Docker down: exit 0"
+  cmp -s "$repo/.env" "$work/env.before" || fail "install with $k lost and Docker down: .env changed"
+  cp -p "$work/env.kept" "$repo/.env"
+done
+# No .env at all beside an existing database: the same, and none is made.
+reset_fake; echo ta-test_db-data > "$work/volumes"; rm "$repo/.env"
+out=$(run_fake deploy --no-pull) && fail "deploy with .env gone: exit 0"
+[ -e "$repo/.env" ] && fail "deploy with .env gone: made a new one with new secrets"
+printf '%s' "$out" | grep -q 'If .env is lost' || fail "deploy with .env gone: no way on: $out"
+cp -p "$work/env.kept" "$repo/.env"
+# An Admin token alone is safe to make again.
+reset_fake; echo ta-test_db-data > "$work/volumes"; set_env ADMIN_TOKEN ""
+out=$(run_fake install) || fail "install with ADMIN_TOKEN lost: exit $?: $out"
+hex64 "$(renv ADMIN_TOKEN)" || fail "install with ADMIN_TOKEN lost: not made again"
+cp -p "$work/env.kept" "$repo/.env"
+
+# deploy with settings: applied with --reconfigure; refused without, unless .env already says the same.
+reset_fake; set_env HOT_WARNING_F 82
+out=$(run_fake deploy --no-pull --set HOT_WARNING_F=75) && fail "deploy --set on an existing .env: exit 0"
+printf '%s' "$out" | grep -q -- '--reconfigure' || fail "deploy --set on an existing .env: --reconfigure not named: $out"
+grep -q ' up -d' "$work/docker.log" 2>/dev/null && fail "deploy --set on an existing .env: deployed anyway"
+[ "$(renv HOT_WARNING_F)" = 82 ] || fail "deploy --set on an existing .env: changed it"
+out=$(run_fake deploy --no-pull --reconfigure --set HOT_WARNING_F=75 --web-port 18099) || fail "deploy --reconfigure --set: exit $?: $out"
+{ [ "$(renv HOT_WARNING_F)" = 75 ] && [ "$(renv WEB_PORT)" = 18099 ]; } || fail "deploy --reconfigure --set: not applied"
+out=$(run_fake deploy --no-pull --set HOT_WARNING_F=75 --web-port 18099) || fail "deploy with the settings it has: exit $?: $out"
+out=$(run_fake deploy --no-pull --web-port 18100) && fail "deploy --web-port on an existing .env: exit 0"
+out=$(run_fake deploy --no-pull --set HOT_WARNIN_F=) && fail "deploy --set with an unknown key: exit 0"
+out=$(run_fake deploy --no-pull --reconfigure "${ok_flags[@]}" --notify-monthly-report on < /dev/null) || fail "deploy --reconfigure with email: exit $?: $out"
+out=$(run_fake deploy --no-pull "${ok_flags[@]}" --notify-monthly-report on --public-url https://alarms.example.org/ < /dev/null) || fail "deploy with the email settings it has: exit $?: $out"
+out=$(run_fake deploy --no-pull --notify-to other@example.org < /dev/null) && fail "deploy with another recipient: exit 0"
+out=$(run_fake deploy --no-pull --smtp-host off < /dev/null) && fail "deploy --smtp-host off with email on: exit 0"
+cp -p "$work/env.kept" "$repo/.env"
+
+# restore refuses a dump cut short before anything is touched.
+reset_fake; rm -rf "$repo/backups"
+printf -- '-- half a dump\nINSERT INTO readings\n' | gzip > "$work/short.sql.gz"; : | gzip > "$work/empty.sql.gz"
+for f in short empty; do
+  out=$(run_fake restore --file "$work/$f.sql.gz" --confirm ta-test < /dev/null) && fail "restore of a $f dump: exit 0"
+  printf '%s' "$out" | grep -q 'cut short' || fail "restore of a $f dump: no reason: $out"
+done
+grep -qE 'stop api|DROP DATABASE' "$work/docker.log" && fail "restore of a dump cut short: touched the stack"
+
+# restore failing or stopped once the database is emptied: api is not started on what is there, the way back
+# is named, and until it is taken nothing deploys onto it or backs it up over the good ones.
+half_restored() {
+  saved=$(find "$repo/backups" -name '*.sql.gz'); saved=${saved#"$repo/"}
+  printf '%s' "$out" | grep -qF "deploy.sh restore --file $saved" || fail "$1: the way back is not named: $out"
+  grep -q 'up -d --wait api' "$work/docker.log" && fail "$1: api started on half a database"
+  reset_fake
+  for action in "deploy --no-pull" backup status; do
+    # shellcheck disable=SC2086 # an action and its flag
+    out=$(run_fake $action) && fail "$1, then $action: exit 0"
+    printf '%s' "$out" | grep -qF "restore --file $saved" || fail "$1, then $action: the way back is not named: $out"
+  done
+  grep -qE ' up -d|mysqldump' "$work/docker.log" && fail "$1: something ran on half a database"
+  # The way back makes no backup of the half database, and ends the refusals.
+  out=$(run_fake restore --file "$saved" --confirm ta-test < /dev/null) || fail "$1, then restored: exit $?: $out"
+  [ "$(dumps)" -eq 1 ] || fail "$1, then restored: $(dumps) backups, not the 1 from before"
+  grep -q 'up -d --wait api' "$work/docker.log" || fail "$1, then restored: api not started"
+  [ -e "$repo/backups/.restore-unfinished" ] && fail "$1, then restored: still marked unfinished"
+}
+reset_fake; rm -rf "$repo/backups"; touch "$work/load.fails"
+out=$(run_fake restore --file "$work/older.sql.gz" --confirm ta-test < /dev/null) && fail "restore that does not load: exit 0"
+half_restored "restore that does not load"
+reset_fake; rm -rf "$repo/backups"; echo 1 > "$work/drop.rc"
+out=$(run_fake restore --file "$work/older.sql.gz" --confirm ta-test < /dev/null) && fail "restore that cannot empty the database: exit 0"
+half_restored "restore that cannot empty the database"
+# Stopped as the deploy window stops a run: TERM to the script and all it started. KILL leaves no chance to say
+# anything, but the next action does.
+if command -v setsid >/dev/null; then
+  for signal in TERM HUP KILL; do
+    reset_fake; rm -rf "$repo/backups"; rm -f "$work/loading" "$work/pid"; touch "$work/load.hangs"
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    (cd "$repo" && PATH="$bin:$PATH" exec setsid bash -c 'echo $$ > "$FAKE_DIR/pid"; exec bash deploy/deploy.sh restore --file "$1" --confirm ta-test --yes' _ "$work/older.sql.gz") > "$work/out" 2>&1 < /dev/null &
+    for _ in $(seq 200); do [ -e "$work/loading" ] && break; sleep 0.05; done
+    [ -e "$work/loading" ] || fail "restore stopped by $signal: never got to the load"
+    kill "-$signal" -- "-$(cat "$work/pid")"
+    wait $! 2>/dev/null && fail "restore stopped by $signal: exit 0"
+    out=$(cat "$work/out")
+    [ "$signal" = KILL ] && out=$(run_fake status)
+    half_restored "restore stopped by $signal"
+  done
+fi
 
 # publish-firmware: the image reaches api as base64 on stdin, never as a file path or an argument;
 # --only is passed through and checked; status and withdraw call the same tool, whose lines (who it is

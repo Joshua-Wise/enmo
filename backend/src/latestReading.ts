@@ -37,3 +37,19 @@ export const LATEST_READING_ID = `
   WHERE r2.device_id = d.id AND r2.recorded_at <= ?
   ORDER BY r2.device_id DESC, r2.recorded_at DESC, r2.id DESC
   LIMIT 1`;
+
+/**
+ * Every Device's latest Reading id at a bound, as a derived table of (device_id, id); its one `?`
+ * is latestAllowed(now). Join it on device_id, then readings on id. MySQL finds each Device's latest
+ * time with one jump along ix_readings_device_recorded_temp per Device (a loose index scan), then the
+ * highest id at that time, as LATEST_READING_ID orders. Run per row of devices, LATEST_READING_ID is
+ * evaluated three times a Device and planned each time: 128 ms for 91 Devices where this takes 2.
+ * For one Device, LATEST_READING_ID is as good. The index is forced for the highest id: until
+ * InnoDB has statistics on readings (just after a bulk load) MySQL can pick ix_readings_recorded
+ * there, and with many Devices stamped at the same second that read 4 million rows for 2,000.
+ */
+export const LATEST_READINGS = `(
+  SELECT m.device_id,
+         (SELECT MAX(r3.id) FROM readings r3 FORCE INDEX (ix_readings_device_recorded_temp) WHERE r3.device_id = m.device_id AND r3.recorded_at = m.at) AS id
+  FROM (SELECT device_id, MAX(recorded_at) AS at FROM readings WHERE recorded_at <= ? GROUP BY device_id) m
+)`;

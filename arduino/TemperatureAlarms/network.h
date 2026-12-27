@@ -11,7 +11,9 @@ void networkBegin();
 // True when WiFi is up. When it is down, gives the network it is trying 30 seconds to join (after a
 // drop, the core's own auto reconnect has those 30 seconds first), then tries the other one: the
 // two in turn until one joins, or the one network again when config.h names a single network. The
-// board stays on whichever joined until it drops. Returns false so the caller skips this loop.
+// board stays on whichever joined until it drops, or until the server has been silent on it (10 minutes
+// on the first, 3 on the fallback) and there is another to try. Returns false so the caller skips
+// this loop.
 bool networkEnsureConnected();
 
 // The network the board is on (or trying): its SSID, and which of config.h's it is, 1 for WIFI_SSID

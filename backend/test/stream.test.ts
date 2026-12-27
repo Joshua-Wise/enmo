@@ -70,12 +70,12 @@ describe('GET /api/dashboard/stream', () => {
     assert.equal(refused.status, 403);
   });
 
-  test('sends a heartbeat comment on the configured interval', async () => {
+  test('sends a heartbeat message, which the page can see, on the configured interval', async () => {
     const stream = await listen();
     await stream.next(); // the opening comment
     const started = Date.now();
     const beat = await stream.next(1000);
-    assert.equal(beat.kind, 'comment');
+    assert.equal(beat.kind, 'heartbeat');
     assert.ok(Date.now() - started < 1000, 'the heartbeat arrived within the interval');
   });
 
@@ -173,7 +173,7 @@ describe('GET /api/dashboard/stream', () => {
     // Over the next few heartbeats, nothing but heartbeats.
     const events = await stream.collect(400);
     assert.ok(events.length > 0, 'the stream is still alive');
-    assert.ok(events.every((e) => e.kind === 'comment'), `unexpected ${JSON.stringify(events)}`);
+    assert.ok(events.every((e) => e.kind === 'heartbeat'), `unexpected ${JSON.stringify(events)}`);
   });
 
   test('close ends every stream, telling the browser to reconnect in 2 s, and refuses new ones (shutdown.ts)', async () => {

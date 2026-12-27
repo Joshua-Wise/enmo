@@ -5,7 +5,7 @@ import { closetType } from '../closet';
 import { conditionsFor, isOffline, LEVELS_WORST_FIRST, worstLevel, type Condition, type ConditionLevel, type ConditionName } from '../conditions';
 import { isTimeZone, localDay, serverTimeZone, todayIn, type LocalDay } from '../localDay';
 import type { ReadingPayload } from '../sse';
-import { LATEST_READING_ID, lastReportAt, latestAllowed } from '../latestReading';
+import { LATEST_READINGS, lastReportAt, latestAllowed } from '../latestReading';
 
 /** How many local days the overview's chart covers, today (partial) included. */
 export const OVERVIEW_DAYS = 7;
@@ -49,13 +49,14 @@ interface LastIncidentRow extends RowDataPacket {
   openSince: Date | null;
 }
 
-/** Every Device with its latest Reading, one step back along the index each (latestReading.ts). */
-const SELECT_DEVICES = `
+/** Every Device with its latest Reading, one jump along the index each (latestReading.ts, LATEST_READINGS). */
+export const SELECT_DEVICES = `
   SELECT d.id, d.hostname, d.closet, d.campus_id AS campusId,
          r.temp_f AS tempF, r.humidity, r.recorded_at AS recordedAt,
          d.last_report_at AS lastReportAt, d.sensor_faults AS sensorFaults
   FROM devices d
-  LEFT JOIN readings r ON r.id = (${LATEST_READING_ID})
+  LEFT JOIN ${LATEST_READINGS} latest ON latest.device_id = d.id
+  LEFT JOIN readings r ON r.id = latest.id
   ORDER BY d.closet, d.hostname`;
 
 /**

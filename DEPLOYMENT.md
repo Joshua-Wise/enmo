@@ -37,11 +37,11 @@ The two scripts are the same tool, with the same actions and the same flags; `--
 | `bootstrap` | Linux only. Installs Docker Engine, the Compose and buildx plugins, and containerd from Docker's own apt or dnf repository, the way [Docker's install guide](https://docs.docker.com/engine/install/) does it (signed by Docker's GPG key; not the `get.docker.com` script), plus git, curl, and cron (`cronie` on RHEL-family servers, whose minimal images have no cron). Enables and starts `docker` and cron, and adds you (the `sudo` caller) to the `docker` group. Uses `sudo` when not run as root. What is already installed is skipped, so it is safe to repeat. A server with a distribution `docker` but no Compose v2 is refused with the uninstall link rather than replaced |
 | `preflight` | Checks Docker, Compose v2, that the daemon is up and runs Linux containers, that the web port is free (or already this stack's), and disk space |
 | `install` | Creates `.env` from `.env.example` with `ADMIN_TOKEN`, `DEVICE_TOKEN`, `DB_PASSWORD`, and `DB_ROOT_PASSWORD` from a cryptographic random source, 64 hex characters each, asks for the port, the SMTP relay for [email notifications](#email-notifications) (blank for none), and, if you want, the thresholds and retention (`--web-port`, `--smtp-host` and the rest, `--set KEY=VALUE` without asking), and limits `.env` to its owner. An existing `.env` is kept: only empty secrets are filled, and nothing else changes without a yes (or `--reconfigure`) |
-| `deploy` | Runs `install` if there is no `.env`, offers `git pull --ff-only` on a clean checkout (`--pull` to do it unasked, `--no-pull` to skip), runs preflight, `docker compose up -d --build --wait`, then checks `/api/health` through `web`. This is also the upgrade. On an install from before `DB_ROOT_PASSWORD`, it first gives MySQL root a password of its own, once, behind the typed project name ([Separate MySQL root password](#separate-mysql-root-password)) |
+| `deploy` | Offers `git pull --ff-only` on a clean checkout (`--pull` to do it unasked, `--no-pull` to skip), runs `install` if there is no `.env`, runs preflight, backs up the database if the version is about to change (`--no-backup` to skip), `docker compose up -d --build --wait`, then checks `/api/health` through `web`. This is also the upgrade; if it does not come up, it prints how to go back ([Rolling back](#rolling-back)). Settings given with it (`--web-port`, `--set`, the email flags) are written to an existing `.env` only with `--reconfigure`; without, it stops before changing anything if they differ from what `.env` has. On an install from before `DB_ROOT_PASSWORD`, it first gives MySQL root a password of its own, once, behind the typed project name ([Separate MySQL root password](#separate-mysql-root-password)) |
 | `status`, `logs` | `docker compose ps` and the health check; recent logs (`--service api`, `--tail 500`, `--follow`) |
 | `backup` | `mysqldump` through the `db` container to `backups/<project>_<date>-<time>.sql.gz`, checked for completeness, then records its time, name, and size in the database (`last_backup`) for Settings, System, which cannot see cron or `backups/` (a warning, and the backup kept, if the api is from before that table). `--keep-days N` then deletes this project's backups older than N days |
 | `schedule-backup`, `unschedule-backup` | Adds a line to your crontab that runs `backup --keep-days 7` every night at 02:00 (`--at HH:MM`, `--keep-days N`), logging to `backups/backup.log`; or removes it. Repeating `schedule-backup` replaces its own line, found by a `# temperature-alarms backup: <checkout>` comment, and other crontab lines are never touched. Linux and macOS; in Git Bash or `deploy.ps1` on Windows it prints the `schtasks` command for Task Scheduler instead |
-| `restore` | Replaces the whole database with a backup (`--file`, or pick from a list): it empties the database first, so a table the backup lacks does not survive it, and the api's migrations recreate any newer table, empty. Asks you to type the project name, and backs up the current database first, recording that backup again once the api is back |
+| `restore` | Replaces the whole database with a backup (`--file`, or pick from a list): it empties the database first, so a table the backup lacks does not survive it, and the api's migrations recreate any newer table, empty. Asks you to type the project name, and backs up the current database first, recording that backup again once the api is back. A dump cut short is refused before anything is touched. If the load fails or is interrupted (Ctrl-C, a lost connection), `api` stays stopped rather than start on half a database, and `status`, `deploy` and `backup` say so, naming the `restore` that puts the earlier state back, until a restore has run to the end |
 | `info` | The dashboard URL, the four secrets (and `DEVICE_TOKEN_PREVIOUS` during a rotation) masked (`--reveal` to print them), the email relay and recipients (or `off`) with the SMTP login, its password masked whole, and the two `config.h` lines for the firmware |
 | `rotate-device-token` | Starts a Device token rotation: the current token becomes `DEVICE_TOKEN_PREVIOUS`, still accepted, a new `DEVICE_TOKEN` is generated, `api` restarts with both, and the new `config.h` line is printed (masked unless `--reveal`). `--finish` ends it once Settings lists no Device on the previous token, and refuses otherwise; `--finish --force` ends it anyway, behind the typed project name ([Rotating the Device token](#rotating-the-device-token)) |
 | `publish-firmware`, `firmware-status`, `withdraw-firmware` | Over-the-air firmware (ADR 0007; README, "Updating boards over the air"). `publish-firmware --file TemperatureAlarms.ino.bin.signed` offers a signed build to every Device, or with `--only ESP_A,ESP_B` to those first, each a registered Device (`ESP-A1B2C3` from a board's log is read as `ESP_A1B2C3`; the same file again without `--only` then widens it, refused while it is held); the image goes into `api` on stdin and is checked there (signed, with a version above the published one), and the answer says who it is offered to. `firmware-status` shows the build on offer, whether it is held and why, a line for each Device it is offered to with where it is on the way (waiting for its next check and when, downloading, running it with its clean Readings, or stuck: Offline, refused the image, never checked in), and the version each Device runs; `withdraw-firmware` stops offering it. The Settings page's Firmware tab does the same from a browser |
@@ -49,6 +49,8 @@ The two scripts are the same tool, with the same actions and the same flags; `--
 | `stop`, `uninstall` | `docker compose stop`; `docker compose down` and the built images, and the `schedule-backup` crontab line if there is one. `--wipe` also deletes the database volume, behind the typed project name. `.env` and `backups/` stay |
 
 Running `deploy` twice is safe: an unchanged checkout leaves the containers running, and a changed one rebuilds and recreates only what changed. The destructive actions take `--confirm <project>` in place of typing the name, so they can be scripted too. The database volume is named after the Compose project, `<project>_db-data`, and the project is Compose's own default, the checkout's folder name. On first install the script writes that name into `.env` as `COMPOSE_PROJECT_NAME`, so renaming or moving the folder later still finds the same volume; it never rewrites the line. Pass `-p` only for a second stack on the same machine, and never to an existing install. An install made by hand before the script has no such line and keeps using the folder name; see [Docker Compose by hand](#docker-compose-by-hand) to pin it.
+
+Have something outside this server watch it, too: if the server dies, so do its alarms ([Watching the server from outside](#watching-the-server-from-outside)).
 
 For a nightly backup, `deploy/deploy.sh schedule-backup` writes the crontab line for you. Backups stay on the server, so copy `backups/` somewhere else too. Settings, System shows how old the last backup is and says to run one once it is over two days old, so a nightly backup that stopped shows there.
 
@@ -205,6 +207,8 @@ Locked out, with no Admin able to sign in: `deploy/deploy.sh reset-admin-passwor
 
 ### Upgrades
 
+`deploy/deploy.sh deploy --pull` does all of this, the backup included. By hand, back up first ([Backups and restore](#backups-and-restore)), since migrations are not undone, and note the commit you are on (`git log -1`), then:
+
 ```bash
 git pull
 docker compose build --pull       # newer node and nginx base images, for their security patches
@@ -220,7 +224,37 @@ An upgrade that adds an index to `readings` takes `api` off the air while it bui
 docker compose exec db sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot temperature_alarms -e "ALTER TABLE readings ADD INDEX ix_readings_device_recorded_temp (device_id, recorded_at, id, temp_f), DROP INDEX ix_readings_device_recorded, ALGORITHM=INPLACE, LOCK=NONE"'
 ```
 
+`api` has five minutes to finish its migrations before Docker calls it unhealthy. One that takes longer makes `deploy` or `up` report a failure and leaves `web` stopped, while the migration carries on: wait for `Server is running on port 3001` in `docker compose logs api`, then run the same command again.
+
 The migration runner holds a MySQL lock while it works, so a second runner, such as a second `api` started while the first is still applying a long migration, waits for the first to finish. After ten minutes it gives up with `Another migration run still holds the lock`; run it again once the first has finished.
+
+### Rolling back
+
+When a new version does not come up, or misbehaves, go back to the commit that ran before. `deploy` prints it when it fails; Settings, System shows the running one.
+
+```bash
+git checkout <previous commit>
+deploy/deploy.sh deploy --no-pull
+```
+
+The older code runs on the newer tables, so nothing needs restoring and no Reading is lost. What the older version does not know about is not recorded while it runs. Go forward again with `git checkout master` and `deploy/deploy.sh deploy --pull`; until that checkout, `git pull` has no branch to pull.
+
+Restore the backup `deploy` made before the upgrade (`deploy/deploy.sh restore --file backups/...`) only if the data itself was damaged: it also drops every Reading since.
+
+### If `.env` is lost
+
+`.env` holds the only copy of the database passwords and the Device token. MySQL opens only with the passwords its volume was made with, and the boards send only the token they were flashed with, so `install` and `deploy` refuse to make new ones beside an existing database. Keep a copy of `.env` somewhere safe, such as a password manager.
+
+With no copy, the containers still have the values, running or stopped, as long as nobody removed them:
+
+```bash
+docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' <project>-api-1 <project>-db-1 \
+  | grep -E '^(ADMIN_TOKEN|DEVICE_TOKEN|DEVICE_TOKEN_PREVIOUS|DB_PASSWORD|MYSQL_ROOT_PASSWORD)='
+```
+
+This prints secrets on your screen. Copy `.env.example` to `.env`, fill those in (`MYSQL_ROOT_PASSWORD` is `DB_ROOT_PASSWORD` there), add `COMPOSE_PROJECT_NAME=<project>` and your own settings, `chmod 600 .env`, and run `deploy/deploy.sh deploy`.
+
+With the containers gone too, start over from a backup: check that `backups/` has a good one, remove the containers and the volume (`docker rm -f` what `docker ps -a` lists for the project, then `docker volume rm <project>_db-data`), run `deploy/deploy.sh install`, put the boards' token from `config.h` in `.env` as `DEVICE_TOKEN`, run `deploy`, then `restore`.
 
 ### Separate MySQL root password
 
@@ -252,24 +286,9 @@ Everything lives in the `db-data` volume. Dump it through the `db` container. Ev
 (umask 077; docker compose exec -T db sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysqldump -uroot --single-transaction temperature_alarms' | gzip > backup_$(date +%Y%m%d_%H%M%S).sql.gz)
 ```
 
-For a nightly copy on a server, put that line in a script and run it from cron, keeping the last week:
+Check the end of what it wrote before trusting it: `gunzip -c backup_....sql.gz | tail -n 1` says `-- Dump completed`. A dump that failed leaves a small file that unzips without an error.
 
-```bash
-sudo tee /usr/local/bin/backup-temperature-db.sh >/dev/null <<'EOS'
-#!/bin/bash
-cd /path/to/temperature-alarms || exit 1
-umask 077
-DIR=/var/backups/temperature-alarms
-mkdir -p "$DIR"
-F="$DIR/backup_$(date +%Y%m%d_%H%M%S).sql.gz"
-docker compose exec -T db sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysqldump -uroot --single-transaction temperature_alarms' | gzip > "$F"
-# Tells Settings, System when (deploy.sh backup does this itself).
-echo "REPLACE INTO last_backup (id, finished_at, file) VALUES (1, UTC_TIMESTAMP(), '$(basename "$F")');" | docker compose exec -T db sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot temperature_alarms'
-find "$DIR" -name 'backup_*.sql.gz' -mtime +7 -delete
-EOS
-sudo chmod +x /usr/local/bin/backup-temperature-db.sh
-# crontab -e:  0 2 * * * /usr/local/bin/backup-temperature-db.sh
-```
+For a nightly copy, use `deploy/deploy.sh schedule-backup`, also on a stack set up by hand: it checks each dump, records it for Settings, System, and deletes old ones only after a good one. Earlier versions of this guide had a script for this, `/usr/local/bin/backup-temperature-db.sh`, which kept failed dumps and deleted good ones. If a server has it, delete its line with `crontab -e`, run `schedule-backup` in its place, and check the files it left in `/var/backups/temperature-alarms`.
 
 Restore into a running stack (the `-T` matters, it lets the file stream in). `deploy/deploy.sh backup` and `restore` do all of this for you, and `restore` backs up first:
 
@@ -283,6 +302,24 @@ docker compose start api
 The drop and create matter: a dump replaces only the tables it holds, so without them a table added after the backup (the incident log, for one) would keep rows from after the backup point, pointing at Readings that are gone. The `temperature` user's grant survives the drop, and the api recreates any table the dump lacks, empty, when it starts.
 
 To move to another machine, copy the repo, the `.env`, and a dump; `up -d --build` there, then restore. Keep `COMPOSE_PROJECT_NAME` in the copied `.env`, or clone into a folder of the same name, so the new machine's volume has the name the old one had.
+
+### Watching the server from outside
+
+Every alarm comes from `api`. If the server loses power, its network, or its database, no closet can raise one, and no email says so: silence looks like a quiet night. Something on another machine has to notice.
+
+Point the district's own monitoring (PRTG, Zabbix, Nagios, Uptime Kuma, whatever already watches the other servers) at:
+
+| Setting | Value |
+|---|---|
+| Address | `https://YOUR_DOMAIN/api/health`, which needs no sign-in |
+| Every | 60 seconds, with a timeout of 10 |
+| Healthy | Status 200 and nothing else. It is 503 when the database is gone or Readings cannot be stored, and 502 when `api` is down |
+| Alert after | 3 failures in a row, so an upgrade's few seconds stay quiet |
+| Alert who | Whoever gets the closet alarms, by a path that does not pass through this server |
+
+It has to run on a different machine, and better not on the same power or switch. Then prove it once: `docker compose stop api`, wait for the alert, `docker compose start api`.
+
+This does not cover a stopped nightly backup or a mail relay that refuses; Settings, System shows both.
 
 ### Database settings and sizing
 
@@ -322,6 +359,10 @@ The shortest proxy is [Caddy](https://caddyserver.com/docs/install), which obtai
 }
 
 YOUR_DOMAIN {
+	# Let's Encrypt only: the boards trust no other authority, and Caddy may turn to ZeroSSL by itself.
+	tls {
+		issuer acme
+	}
 	reverse_proxy 127.0.0.1:8080 {
 		flush_interval -1
 	}
@@ -341,7 +382,7 @@ http:// {
 
 With nginx and certbot instead, follow steps 5 and 6 of the [manual install](#5-nginx), which give the same split, with every `proxy_pass` pointed at `http://127.0.0.1:8080` and the snippet's `root`, `index`, and asset locations replaced by a single `location /` carrying the same `proxy_*` lines as its `/api/` block.
 
-Boards with an `https://` server URL check the certificate against Let's Encrypt's roots and the hostname (README, Transport for production boards), so any renewal, Caddy's or certbot's, is fine for them. The Firmware tab uploads a build of about 430 KB to `/api/firmware`: Caddy has no body limit, and an nginx in front needs `client_max_body_size 1m;` in its HTTPS server, since its default is exactly 1 MB and a bigger build would be refused. One with `http://YOUR_DOMAIN`, or `http://` and the server's address, keeps posting over plain HTTP through the blocks above; with the stack on `127.0.0.1:8080`, the proxy is now the only way in.
+Boards with an `https://` server URL check the certificate against Let's Encrypt's roots and the hostname (README, Transport for production boards), so any renewal from Let's Encrypt, Caddy's or certbot's, is fine for them. A certificate from any other authority is not: browsers accept it, and every board goes Offline until it is replaced. That is what `issuer acme` above prevents; keep it when you change the block. The Firmware tab uploads a build of about 430 KB to `/api/firmware`: Caddy has no body limit, and an nginx in front needs `client_max_body_size 1m;` in its HTTPS server, since its default is exactly 1 MB and a bigger build would be refused. One with `http://YOUR_DOMAIN`, or `http://` and the server's address, keeps posting over plain HTTP through the blocks above; with the stack on `127.0.0.1:8080`, the proxy is now the only way in.
 
 #### Client addresses behind the proxy: `TRUST_PROXY`
 
@@ -364,12 +405,12 @@ nginx believes `X-Forwarded-For` only on connections from the addresses you list
 
 ### Rotating the Device token
 
-Every board carries the one Device token, so a lost or stolen board, or a token seen where it should not be, means a new token in every board's flash. The backend accepts a second, previous token while that happens (ADR 0003), so no board goes dark:
+Every board carries the one Device token, so a lost or stolen board, or a token seen where it should not be, means a new token in every board's flash. **For a lost or stolen board, flash the new token over USB only, and change the WiFi password**: the old token downloads whatever build is published, so a token sent over the air reaches the thief too (README, "Secrets on the board"). The backend accepts a second, previous token while that happens (ADR 0003), so no board goes dark:
 
 1. `deploy/deploy.sh rotate-device-token`: the current token moves to `DEVICE_TOKEN_PREVIOUS` in `.env`, a new `DEVICE_TOKEN` is generated, and `api` restarts with both. If `api` does not come back healthy, `.env` goes back to the old token alone. The new `config.h` line is printed masked; `deploy.sh info --reveal` prints it in full.
 2. Reflash every board with the new token (README, "Flashing a batch"). Boards on either token keep reporting meanwhile.
 3. Settings shows an Admin the rotation: each Device whose latest Reading still came with the previous token, and each Device not heard since `api` last started (whose token it cannot know yet). `api`'s log names each Device still on the previous token once an hour, by hostname, never the token. The same list is `GET /api/devices/rotation` with the Admin token.
-4. When the list is empty, `deploy/deploy.sh rotate-device-token --finish` clears `DEVICE_TOKEN_PREVIOUS` and restarts `api`; the old token is refused from then on. While any Device is listed it refuses, naming them: reflash them, or delete in Settings a Device that is gone for good, and run it again a Report interval later. `--finish --force` (typed project name) ends the rotation anyway, and the boards still on the old token stop reporting until reflashed.
+4. When the list is empty, `deploy/deploy.sh rotate-device-token --finish` clears `DEVICE_TOKEN_PREVIOUS` and restarts `api`; the old token is refused from then on. While any Device is listed it refuses, naming them: reflash them, or delete in Settings a Device that is gone for good, and run it again a Report interval later. `--finish --force` (typed project name) ends the rotation anyway, and the boards still on the old token stop reporting until reflashed. If the rotation was interrupted before `api` restarted with both tokens (a closed terminal, Ctrl-C), `--finish` says so and changes nothing, since `api` cannot say which boards still need the old one: run `deploy/deploy.sh deploy`, wait a Report interval, and finish again.
 
 Only Readings with neither token count toward the wrong-token limit (100 per address per 15 minutes), so boards on the previous token never lock out their campus. The backend refuses to start if `DEVICE_TOKEN_PREVIOUS` equals `DEVICE_TOKEN` or `ADMIN_TOKEN`. A second rotation is refused until the first is finished; the list lives in `api`'s memory, so after a restart every Device is "not heard" until its next Reading, within one Report interval.
 
@@ -679,16 +720,22 @@ Then walk the same path as the Compose [first run](#first-run), with `https://YO
 ```bash
 sudo tee /usr/local/bin/backup-temperature-db.sh >/dev/null <<'EOS'
 #!/bin/bash
+# Any step that fails ends the script there: a failed dump is not kept, not recorded, and deletes nothing.
+set -euo pipefail
+umask 077
 DIR=/var/backups/temperature-alarms
 mkdir -p "$DIR"
 F="$DIR/backup_$(date +%Y%m%d_%H%M%S).sql.gz"
-mysqldump --defaults-extra-file=/root/.my.cnf temperature_alarms | gzip > "$F"
+trap 'rm -f "$F.part"' EXIT
+mysqldump --defaults-extra-file=/root/.my.cnf temperature_alarms | gzip > "$F.part"
+gzip -dc "$F.part" | tail -n 1 | grep 'Dump completed' > /dev/null
+mv "$F.part" "$F"
 # Tells Settings, System when.
 mysql --defaults-extra-file=/root/.my.cnf temperature_alarms -e "REPLACE INTO last_backup (id, finished_at, file) VALUES (1, UTC_TIMESTAMP(), '$(basename "$F")')"
 find "$DIR" -name 'backup_*.sql.gz' -mtime +7 -delete
 EOS
 sudo chmod +x /usr/local/bin/backup-temperature-db.sh
-# crontab -e:  0 2 * * * /usr/local/bin/backup-temperature-db.sh
+# sudo crontab -e:  0 2 * * * /usr/local/bin/backup-temperature-db.sh
 ```
 
 Put the database credentials in `/root/.my.cnf` (mode 600) rather than in the script.

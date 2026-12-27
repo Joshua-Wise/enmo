@@ -55,7 +55,7 @@ finally { Remove-Item -LiteralPath $EnvPath -ErrorAction SilentlyContinue }
 # and answers what the action asks. Nothing reaches a real daemon.
 $work = Join-Path ([System.IO.Path]::GetTempPath()) "deploy-test-$PID"
 New-Item -ItemType Directory -Path $work -Force | Out-Null
-$fake = @{ Log = @(); DbStdin = @(); FwStdin = @(); UserStdin = @(); FwRc = 0; RotationOut = @(); RotationRc = 0; DbRc = 0; Volume = $false; RealBackup = $false; Built = @() }
+$fake = @{ Log = @(); DbStdin = @(); FwStdin = @(); UserStdin = @(); FwRc = 0; RotationOut = @(); RotationRc = 0; DbRc = 0; Volume = $false; RealBackup = $false; Built = @(); Docker = $true; Installed = ''; UpRc = 0; DropRc = 0; LoadRc = 0; Whole = $true }
 $run = {
     param([string[]]$Arguments)
     $script:ast = $ast
@@ -65,12 +65,16 @@ $run = {
     }
     foreach ($fn in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) { . ([scriptblock]::Create($fn.Extent.Text)) }
     $RepoDir = $work; $EnvPath = Join-Path $work '.env'; $ExamplePath = Join-Path $PSScriptRoot '..\.env.example'
-    $BackupDir = Join-Path $work 'backups'; $UseColour = $false
+    $BackupDir = Join-Path $work 'backups'; $RestoreMark = Join-Path $BackupDir '.restore-unfinished'; $UseColour = $false
     function Invoke-Dc {
         $line = "$args"; $fake.Log += $line
         $global:LASTEXITCODE = 0
         # What a build would bake into api's image (backend/Dockerfile).
         if ($line -like 'build*' -or $line -like 'up*--build*') { $fake.Built += @("APP_VERSION=$env:APP_VERSION") }
+        if ($line -like 'up -d --build*') { $global:LASTEXITCODE = $fake.UpRc; return }
+        if ($line -like "exec -T db sh -c*DROP DATABASE*") { $global:LASTEXITCODE = $fake.DropRc; return }
+        if ($line -like "exec -T db sh -c gzip -dc*grep -q 'Dump completed'") { $global:LASTEXITCODE = [int](-not $fake.Whole); return }
+        if ($line -like 'exec -T db sh -c gzip -dc*mysql -uroot*') { $global:LASTEXITCODE = $fake.LoadRc; return }
         # The dump is made in db and copied out: the copy lands as a small file.
         if ($line -like 'exec -T db sh -c*mysqldump*') { return }
         if ($line -like 'cp db:*') { Set-Content -LiteralPath $args[2] -Value '-- Dump completed'; return }
@@ -84,6 +88,8 @@ $run = {
     function Get-ProjectName { return 'ta-test' }
     function Test-Health { return $true }
     function Test-DbVolume { return $fake.Volume }
+    function Test-DockerAnswers { return $fake.Docker }
+    function Get-InstalledVersion { return $fake.Installed }
     function Invoke-Preflight { return $true }
     function Invoke-MaybePull { }
     if (-not $fake.RealBackup) { function Invoke-Backup { $fake.Log += 'backup'; $script:LastBackup = 'backups\ta-test.sql.gz' } }
@@ -96,6 +102,7 @@ $run = {
 }
 function Invoke-Fake([string[]]$Arguments) {
     $fake.Log = @(); $fake.DbStdin = @()
+    $script:LastBackup = ''; $script:LastBackupAt = ''; $script:PreviousVersion = ''
     return (& $run $Arguments)
 }
 $envFile = Join-Path $work '.env'
@@ -284,6 +291,11 @@ try {
     $fake.RotationOut = @('GET /api/devices/rotation answered 500'); $fake.RotationRc = 1
     Expect (Invoke-Fake @('rotate-device-token', '--finish')) $false 'finish with api failing: succeeded'
     Expect ((EnvOf 'DEVICE_TOKEN_PREVIOUS') -eq $old) $true 'finish with api failing: cleared'
+    # api running without the previous token: its empty list says nothing.
+    $fake.RotationOut = @(); $fake.RotationRc = 4
+    Expect (Invoke-Fake @('rotate-device-token', '--finish', '--force', '--confirm', 'ta-test')) $false 'finish after an interrupted rotation: succeeded'
+    Expect ((EnvOf 'DEVICE_TOKEN_PREVIOUS') -eq $old) $true "finish after an interrupted rotation: the boards' token was cleared"
+    Expect ((& $said) -match 'deploy.ps1 deploy') $true 'finish after an interrupted rotation: no way on'
     SetEnvLine 'DEVICE_TOKEN_PREVIOUS' ''
 
     # An install from before DB_ROOT_PASSWORD (its volume made by master).
@@ -359,7 +371,103 @@ try {
     $fake.Built = @()
     Expect (Invoke-Fake @('deploy', '--no-pull')) $true "deploy failed: $(& $said)"
     Expect ((@($fake.Built | Sort-Object -Unique) -join ',') -eq "APP_VERSION=$version") $true "deploy: built with $($fake.Built -join ','), not APP_VERSION=$version"
+
+    # deploy backs the database up before a new version starts on it, and says how to go back if that fails.
+    $fake.Volume = $true; $fake.Installed = 'abc1234 2026-01-01'
+    Expect (Invoke-Fake @('deploy', '--no-pull')) $true "upgrade failed: $(& $said)"
+    $up = -1; for ($i = 0; $i -lt $fake.Log.Count; $i++) { if ($fake.Log[$i] -like 'up -d --build*') { $up = $i } }
+    Expect ([array]::IndexOf([string[]]$fake.Log, 'backup') -ge 0 -and [array]::IndexOf([string[]]$fake.Log, 'backup') -lt $up) $true 'upgrade: no backup before the new version started'
+    Expect (Invoke-Fake @('deploy', '--no-pull', '--no-backup')) $true "upgrade --no-backup failed: $(& $said)"
+    Expect ($fake.Log -contains 'backup') $false 'upgrade --no-backup: made a backup'
+    $fake.UpRc = 1
+    Expect (Invoke-Fake @('deploy', '--no-pull')) $false 'upgrade that does not start: succeeded'
+    Expect ((& $said).Contains('git checkout abc1234; deploy\deploy.ps1 deploy --no-pull') -and (& $said) -match 'before this deploy: backups') $true "upgrade that does not start: no way back: $(& $said)"
+    $fake.UpRc = 0; $fake.Installed = $version
+    Expect (Invoke-Fake @('deploy', '--no-pull')) $true "deploy of the same version failed: $(& $said)"
+    Expect ($fake.Log -contains 'backup') $false 'deploy of the same version: made a backup'
+    $fake.Volume = $false; $fake.Installed = ''
+    Expect (Invoke-Fake @('deploy', '--no-pull')) $true "first deploy failed: $(& $said)"
+    Expect ($fake.Log -contains 'backup') $false 'first deploy: backed up a database that is not there'
     Remove-Item -LiteralPath (Join-Path $work '.git') -Recurse -Force
+
+    # .env is rewritten whole or not at all. The folder refusing new files stands in for a full disk.
+    $kept = Get-EnvText
+    Expect (@(Get-ChildItem -LiteralPath $work -Force | Where-Object { $_.Name -like '.env.*' }).Count -eq 0) $true 'a temp file was left beside .env'
+    $blocker = "$envFile.$PID.tmp"
+    New-Item -ItemType Directory -Path $blocker | Out-Null
+    Expect (Invoke-Fake @('install', '--reconfigure', '--set', 'HOT_WARNING_F=83')) $false '.env that cannot be written: succeeded'
+    Expect ((& $said) -match 'cannot write .env' -and (Get-EnvText) -ceq $kept) $true ".env that cannot be written: not kept, or no reason given: $(& $said)"
+    Remove-Item -LiteralPath $blocker -Force -Recurse -ErrorAction SilentlyContinue
+
+    # Secrets an existing database was made with are lost, not new: refused, and nothing written.
+    foreach ($k in 'DB_PASSWORD', 'DEVICE_TOKEN') {
+        SetEnvLine $k ''; $before = Get-EnvText
+        $fake.Volume = $true
+        foreach ($action in @(@('install'), @('deploy', '--no-pull'))) {
+            Expect (Invoke-Fake $action) $false "$($action[0]) with $k lost: succeeded"
+            Expect ((Get-EnvText) -ceq $before) $true "$($action[0]) with $k lost: .env changed"
+            Expect ((& $said) -match 'If .env is lost') $true "$($action[0]) with $k lost: no way on: $(& $said)"
+        }
+        # Docker not answering: there is no telling, so the same.
+        $fake.Volume = $false; $fake.Docker = $false
+        Expect (Invoke-Fake @('install')) $false "install with $k lost and Docker down: succeeded"
+        Expect ((Get-EnvText) -ceq $before) $true "install with $k lost and Docker down: .env changed"
+        $fake.Docker = $true
+        [IO.File]::WriteAllText($envFile, "$kept`n")
+    }
+    # No .env at all beside an existing database: the same, and none is made. An Admin token alone is safe to make again.
+    $fake.Volume = $true
+    Remove-Item -LiteralPath $envFile -Force
+    Expect (Invoke-Fake @('deploy', '--no-pull')) $false 'deploy with .env gone: succeeded'
+    Expect (Test-Path -LiteralPath $envFile) $false 'deploy with .env gone: made a new one with new secrets'
+    [IO.File]::WriteAllText($envFile, "$kept`n")
+    SetEnvLine 'ADMIN_TOKEN' ''
+    Expect (Invoke-Fake @('install')) $true "install with ADMIN_TOKEN lost failed: $(& $said)"
+    Expect (Hex64 (EnvOf 'ADMIN_TOKEN')) $true 'install with ADMIN_TOKEN lost: not made again'
+    $fake.Volume = $false
+    [IO.File]::WriteAllText($envFile, "$kept`n")
+
+    # deploy with settings: applied with --reconfigure; refused without, unless .env already says the same.
+    SetEnvLine 'HOT_WARNING_F' '82'
+    Expect (Invoke-Fake @('deploy', '--no-pull', '--set', 'HOT_WARNING_F=75')) $false 'deploy --set on an existing .env: succeeded'
+    Expect ((& $said) -match '--reconfigure' -and (EnvOf 'HOT_WARNING_F') -eq '82' -and @($fake.Log | Where-Object { $_ -like 'up -d*' }).Count -eq 0) $true "deploy --set on an existing .env: applied, deployed, or no reason: $(& $said)"
+    Expect (Invoke-Fake @('deploy', '--no-pull', '--reconfigure', '--set', 'HOT_WARNING_F=75', '--web-port', '18099')) $true "deploy --reconfigure --set failed: $(& $said)"
+    Expect ((EnvOf 'HOT_WARNING_F') -eq '75' -and (EnvOf 'WEB_PORT') -eq '18099') $true 'deploy --reconfigure --set: not applied'
+    Expect (Invoke-Fake @('deploy', '--no-pull', '--set', 'HOT_WARNING_F=75', '--web-port', '18099')) $true "deploy with the settings it has failed: $(& $said)"
+    Expect (Invoke-Fake @('deploy', '--no-pull', '--web-port', '18100')) $false 'deploy --web-port on an existing .env: succeeded'
+    Expect (Invoke-Fake @('deploy', '--no-pull', '--set', 'HOT_WARNIN_F=')) $false 'deploy --set with an unknown key: succeeded'
+    Expect (Invoke-FakeStdin '' (@('deploy', '--no-pull', '--reconfigure', '--notify-monthly-report', 'on') + $okFlags)) $true "deploy --reconfigure with email failed: $(& $said)"
+    Expect (Invoke-FakeStdin '' (@('deploy', '--no-pull', '--notify-monthly-report', 'on') + $okFlags)) $true "deploy with the email settings it has failed: $(& $said)"
+    Expect (Invoke-FakeStdin '' @('deploy', '--no-pull', '--notify-to', 'other@example.org')) $false 'deploy with another recipient: succeeded'
+    Expect (Invoke-FakeStdin '' @('deploy', '--no-pull', '--smtp-host', 'off')) $false 'deploy --smtp-host off with email on: succeeded'
+    [IO.File]::WriteAllText($envFile, "$kept`n")
+
+    # restore refuses a dump cut short before anything is touched.
+    $fake.RealBackup = $true
+    Remove-Item -LiteralPath $backups -Recurse -Force -ErrorAction SilentlyContinue
+    $fake.Whole = $false
+    Expect (Invoke-Fake @('restore', '--file', $older, '--confirm', 'ta-test')) $false 'restore of a dump cut short: succeeded'
+    Expect ((& $said) -match 'cut short' -and $fake.Log -notcontains 'stop api') $true "restore of a dump cut short: touched the stack, or no reason: $(& $said)"
+    $fake.Whole = $true
+    # Failing once the database is emptied: api is not started on what is there, the way back is named, and
+    # until it is taken nothing deploys onto it or backs it up. (Ctrl-C runs the same code; not sent here.)
+    foreach ($case in 'LoadRc', 'DropRc') {
+        Remove-Item -LiteralPath $backups -Recurse -Force -ErrorAction SilentlyContinue
+        $fake[$case] = 1
+        Expect (Invoke-Fake @('restore', '--file', $older, '--confirm', 'ta-test')) $false "restore, ${case}: succeeded"
+        $fake[$case] = 0
+        $saved = @(Get-ChildItem -LiteralPath $backups -Filter '*.sql.gz')[0].FullName
+        Expect ((& $said).Contains("restore --file $saved")) $true "restore, ${case}: the way back is not named: $(& $said)"
+        Expect ($fake.Log -contains 'up -d --wait api') $false "restore, ${case}: api started on half a database"
+        foreach ($action in @(@('deploy', '--no-pull'), @('backup'), @('status'))) {
+            Expect (Invoke-Fake $action) $false "restore, ${case}, then $($action[0]): succeeded"
+            Expect ((& $said).Contains("restore --file $saved")) $true "restore, ${case}, then $($action[0]): the way back is not named: $(& $said)"
+        }
+        Expect (Invoke-Fake @('restore', '--file', $saved, '--confirm', 'ta-test')) $true "restore, ${case}, then restored failed: $(& $said)"
+        Expect (@(Get-ChildItem -LiteralPath $backups -Filter '*.sql.gz').Count -eq 1 -and $fake.Log -contains 'up -d --wait api') $true "restore, ${case}, then restored: backed up half a database, or api not started"
+        Expect (Invoke-Fake @('backup')) $true "restore, ${case}, then restored: backup still refused: $(& $said)"
+    }
+    $fake.RealBackup = $false
 
     # publish-firmware: the image reaches api as base64 on stdin; --only is passed through and checked.
     $bin = Join-Path $work 'fw.bin.signed'

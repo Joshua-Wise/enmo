@@ -17,6 +17,10 @@ static const char READINGS_PATH[] = "/api/readings";
 static const size_t RESPONSE_LOG_MAX = 120;
 static const unsigned long RESPONSE_READ_MS = 2 * 1000UL;
 
+// SERVER_URL plus the readings path, built once in reporterBegin() so no String is
+// rebuilt on the heap every interval.
+static String readingsUrl;
+
 // Text for the JSON: printable ASCII only, without quotes or backslashes, so it never breaks the body.
 static String jsonText(const String& text) {
   String clean;
@@ -102,32 +106,28 @@ static int post(WiFiClient& client, const String& body, int accepted, String& re
   HTTPClient http;
   http.setTimeout(SERVER_TIMEOUT_MS);
   http.setReuse(false);
-  if (!http.begin(client, serverUrl(READINGS_PATH))) return HTTPC_ERROR_CONNECTION_FAILED;
+  if (!http.begin(client, readingsUrl)) return HTTPC_ERROR_CONNECTION_FAILED;
   http.addHeader(F("Content-Type"), F("application/json"));
   http.addHeader(F("Authorization"), F("Bearer " DEVICE_TOKEN));  // one string in flash, built at compile time
   // The server names a newer build waiting for this board in a header, so the board checks at once.
-  // An absent header reads as "", which is 0: none waiting.
-  const char* wanted[] = {"X-Firmware-Available"};
-  http.collectHeaders(wanted, 1);
+  // An absent header reads as "", which is 0: none waiting. Date keeps the board's clock right.
+  const char* wanted[] = {"X-Firmware-Available", "Date"};
+  http.collectHeaders(wanted, 2);
   int status = http.POST(body);
+  if (status > 0) serverHeard(http.header("Date"));
+  else serverNotHeard();
   if (status == accepted) updaterOffered(http.header("X-Firmware-Available").toInt());
-  if (status > 0 && status != accepted) response = responseStart(client);
+  if (status > 0 && status != accepted) response = responseStart(http.getStream());  // not `client`: HTTPClient reads through a clone of it
   http.end();
   return status;
 }
 
 void reporterBegin() {
+  readingsUrl = serverUrl(READINGS_PATH);
   Serial.print(F("report: every "));
   Serial.print(REPORT_INTERVAL_SECONDS);
   Serial.print(F(" s to "));
-  Serial.println(serverUrl(READINGS_PATH));
-}
-
-// Whether the server took the report, as far as moving to the other server goes: no answer, the token
-// refused, the Device unknown there, or a server error is not; a refusal of the values (422) or the
-// rate limit (429) is the server working.
-static bool taken(int status, int accepted) {
-  return status == accepted || (status > 0 && status != HTTP_CODE_UNAUTHORIZED && status != HTTP_CODE_NOT_FOUND && status < 500);
+  Serial.println(readingsUrl);
 }
 
 // POSTs the body once and logs the outcome: `success` when the server answers `accepted`.
@@ -140,10 +140,8 @@ static void send(const String& body, int accepted, const __FlashStringHelper* su
     Serial.print(F("report: failed, "));
     Serial.print(problem);
     Serial.println(F(", token not sent"));
-    serverReportTaken(false);
     return;
   }
-  serverReportTaken(taken(status, accepted));
 
   if (status == accepted) {
     Serial.println(success);
@@ -151,7 +149,12 @@ static void send(const String& body, int accepted, const __FlashStringHelper* su
   }
   if (status < 0) {
     Serial.print(F("report: failed, "));
-    Serial.println(HTTPClient::errorToString(status));
+    Serial.print(HTTPClient::errorToString(status));
+    if (serverUsesTls() && serverTlsError()[0] != '\0') {
+      Serial.print(F(", TLS: "));
+      Serial.print(serverTlsError());
+    }
+    Serial.println();
   } else {
     Serial.print(F("report: "));
     Serial.print(status);

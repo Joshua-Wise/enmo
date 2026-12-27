@@ -1,9 +1,10 @@
 import { test, describe, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import type { Pool } from 'mysql2/promise';
+import type { Pool, RowDataPacket } from 'mysql2/promise';
 import { createTestPool, resetDatabase } from './helpers/database';
 import { startServer, testConfig, TEST_DEVICE_TOKEN, type RunningServer } from './helpers/server';
 import { api, asAdmin, asDevice, json, type Campus } from './helpers/api';
+import { settlesWithin } from './helpers/gate';
 import { createDeviceSightings, TOKEN_MISMATCH_WINDOW_MS } from '../src/deviceSightings';
 
 const wrongToken = (address = '198.51.100.40'): RequestInit => ({
@@ -186,5 +187,37 @@ describe('a board with the Device token that nobody has registered (adoption)', 
     const [board] = await pending();
     assert.equal(board.hostname, 'ESP_64533B');
     assert.equal(board.lastReading, null);
+  });
+});
+
+describe('more unregistered boards at once than the pool has connections', () => {
+  test('each is answered 404 and listed, and the API goes on answering', async () => {
+    const pool = createTestPool();
+    await resetDatabase(pool);
+    const server = await startServer(pool, testConfig());
+    const client = api(server);
+    // Holds every board at its first statement until all ten connections are taken: what a database that
+    // stalls for a few seconds does to a batch of flashed boards nobody has registered yet.
+    const blocker = createTestPool();
+    const lock = await blocker.getConnection();
+    await lock.query('LOCK TABLES devices WRITE');
+    const boards = Array.from({ length: 25 }, (_, i) => `ESP_${(0xa00000 + i).toString(16).toUpperCase()}`);
+    const posts = Promise.all(boards.map(async (device) => (await client.readings.add({ device, temp: 70, humidity: 40 }, asDevice())).status));
+    const waiting = async () => {
+      const [rows] = await lock.query<RowDataPacket[]>("SELECT COUNT(*) AS n FROM information_schema.processlist WHERE state LIKE 'Waiting for table metadata lock%'");
+      return Number(rows[0].n);
+    };
+    while ((await waiting()) < 10) await new Promise((resolve) => setTimeout(resolve, 20));
+    await lock.query('UNLOCK TABLES');
+    lock.release();
+    await blocker.end();
+    try {
+      assert.ok(await settlesWithin(posts, 5000), 'the boards were never answered: the pool is deadlocked');
+      assert.deepEqual(new Set(await posts), new Set([404]));
+      assert.equal((await json<PendingDevice[]>(await fetch(client.devices.url('/pending'), asAdmin()))).length, boards.length);
+    } finally {
+      // A deadlocked pool never ends on its own; its connections are dropped so a failure is a failure and not a hang.
+      await Promise.race([server.close().then(() => pool.end()), new Promise((resolve) => setTimeout(resolve, 2000))]);
+    }
   });
 });

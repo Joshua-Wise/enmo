@@ -20,7 +20,7 @@ import {
   type TimedReading,
 } from './incidents';
 import type { AcknowledgementPayload, Broadcaster, IncidentPayload } from './sse';
-import { LATEST_READING_ID, lastReportAt, latestAllowed } from './latestReading';
+import { LATEST_READING_ID, LATEST_READINGS, lastReportAt, latestAllowed } from './latestReading';
 import { enqueueNotifications } from './outboxStore';
 
 /** A pool or one of its connections: anything that runs a statement. */
@@ -141,15 +141,19 @@ async function saveSteps(db: Db, deviceId: number, steps: IncidentStep[]): Promi
 }
 
 /**
- * A Device's latest Reading at `at`, or with `skip` the one that many steps before it: one step
- * back along the index from the latest (latestReading.ts).
+ * A Device's latest Reading at `at`, or with `skip` the one that many steps before it. The id is
+ * found on ix_readings_device_recorded_temp alone, then its row by primary key. Asked for
+ * `humidity`, which that index lacks, in one step, MySQL read about 20,000 pages to return two rows on
+ * every Reading, more the more Readings it expected in the range; this way it reads about 65.
  */
+export const READING_STEPS_BACK = `
+  SELECT r.temp_f AS tempF, r.humidity, r.recorded_at AS recordedAt
+  FROM (SELECT id FROM readings
+        WHERE device_id = ? AND recorded_at <= ? ORDER BY device_id DESC, recorded_at DESC, id DESC LIMIT 1 OFFSET ?) latest
+  JOIN readings r ON r.id = latest.id`;
+
 export async function latestReadingOf(conn: PoolConnection, deviceId: number, at: Date, skip = 0): Promise<TimedReading | null> {
-  const [rows] = await conn.query<LatestReadingRow[]>(
-    `SELECT temp_f AS tempF, humidity, recorded_at AS recordedAt FROM readings
-     WHERE device_id = ? AND recorded_at <= ? ORDER BY device_id DESC, recorded_at DESC, id DESC LIMIT 1 OFFSET ?`,
-    [deviceId, latestAllowed(at), skip],
-  );
+  const [rows] = await conn.query<LatestReadingRow[]>(READING_STEPS_BACK, [deviceId, latestAllowed(at), skip]);
   return rows[0] ?? null;
 }
 
@@ -224,22 +228,24 @@ interface LatestReadingRow extends RowDataPacket {
 }
 
 
+/** The Devices the sweep may open Offline for: each with its latest Reading's time, none already Offline. */
+export const SWEEP_CANDIDATES = `
+  SELECT d.id AS deviceId, d.last_report_at AS lastReportAt, r.recorded_at AS recordedAt
+  FROM devices d
+  JOIN ${LATEST_READINGS} latest ON latest.device_id = d.id
+  JOIN readings r ON r.id = latest.id
+  WHERE NOT EXISTS (SELECT 1 FROM incidents i WHERE i.device_id = d.id AND i.open_condition = 'Offline')`;
+
 /**
  * Open an Offline incident for every Device the server would now report Offline that has none
- * open. One indexed lookup per Device finds the candidates; each is then rechecked under its
+ * open. One jump along the index per Device finds the candidates; each is then rechecked under its
  * row lock, so a report that lands meanwhile wins. Silence counts from a Device's last report, a
  * Reading or a fault report (docs/adr/0009), or from `heardSince` when that is later
  * (listening.ts). Only a Device with a Reading is a candidate: the last one is the peak. With
  * `notify`, each opening is queued for email in the same transaction (docs/adr/0008).
  */
 export async function sweepOffline(pool: Pool, rules: ConditionRules, now: Date, heardSince?: Date, notify = false): Promise<ChangedIncident[]> {
-  const [candidates] = await pool.query<LatestReadingRow[]>(
-    `SELECT d.id AS deviceId, d.last_report_at AS lastReportAt, r.recorded_at AS recordedAt
-     FROM devices d
-     JOIN readings r ON r.id = (${LATEST_READING_ID})
-     WHERE NOT EXISTS (SELECT 1 FROM incidents i WHERE i.device_id = d.id AND i.open_condition = 'Offline')`,
-    [latestAllowed(now)],
-  );
+  const [candidates] = await pool.query<LatestReadingRow[]>(SWEEP_CANDIDATES, [latestAllowed(now)]);
   const lastOf = (row: Pick<LatestReadingRow, 'lastReportAt' | 'tempF' | 'humidity' | 'recordedAt'>): LastReport => ({
     at: lastReportAt(row.lastReportAt ?? null, row.recordedAt, now) ?? row.recordedAt,
     reading: { tempF: row.tempF, humidity: row.humidity, recordedAt: row.recordedAt },

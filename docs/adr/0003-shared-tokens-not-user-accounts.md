@@ -34,3 +34,11 @@ A lost board's token stays valid until `--finish`, so the window should be as sh
 ## Update 2026-10-08: viewing is no longer open
 
 Superseded in part by [ADR 0010](0010-sign-in-and-users.md): the owner put the whole site behind a username and password, so "viewing the dashboard and history stays unauthenticated by design" no longer holds, and the Admin token is no longer entered in Settings. The Admin token remains the machine credential for scripts and still authorises every change as a Bearer; the Device token and everything above about it are unchanged.
+
+## Update 2026-12-19: a stolen board means USB, not over the air
+
+The 2026-10-06 update calls the rotation window "the remedy for a leak". It is not, when the new token goes out over the air: `GET /api/firmware` accepts the previous token too (it must, or boards could not fetch the build that carries the new one), and the image holds the new token and the WiFi passwords in plain text. Whoever holds a stolen board's token reads the new one out of the image, at every rotation.
+
+So there are two procedures (README, "Secrets on the board"). A routine rotation goes over the air as before. After a lost or stolen board or a leaked token, no build is published, every board gets the new token over USB, and the WiFi password changes.
+
+Per-Device tokens would end this: a stolen board would expose only itself. They stay unbuilt for the reasons above, and because what is at stake is false Readings and a VLAN that reaches only the server. Reconsider if a board is ever stolen, or before the fleet grows past what can be reflashed by hand.

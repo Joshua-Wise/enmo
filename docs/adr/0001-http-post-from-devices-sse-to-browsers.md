@@ -30,3 +30,11 @@ The owner chose, before the production install and flashing day, among (a) plain
 - The plain-HTTP Readings route that DEPLOYMENT.md's TLS proxy keeps is only for boards flashed with `http://`; production boards do not use port 80.
 
 README ("Transport for production boards") and DEPLOYMENT.md (Security, and TLS step 6) give the checks.
+
+## Update 2026-12-19: a false time can also silence a board
+
+The update above says a false time "could only let an expired certificate for the name pass". It can also do the opposite: with a time outside the certificate's dates, the good certificate fails, and the board kept that time for 12 hours. A server that restarts with its clock wrong for a minute, or anyone on the path who answers that one unchecked GET, could take boards Offline for half a day. From firmware 13:
+
+- A request that gets no answer makes the board ask for the time again, at most every two minutes.
+- The clock is kept from the `Date` of the answers to its Readings, over checked TLS. The unchecked GET is made at boot, when requests fail, and when there has been no checked answer for 12 hours.
+- With no HTTP answer of any status for an hour the board restarts. Before that, with a second network, it tries the other one: after 10 minutes of silence on the first, 3 on the second.

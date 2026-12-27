@@ -64,6 +64,23 @@ export async function enqueueNotifications(db: Db, changed: ChangedIncident[], a
   return rows.length;
 }
 
+/**
+ * Queue the opening of every incident a Device has open that was never emailed as opened: what a move
+ * off the Bench calls for, since nothing is queued there and an open incident does not open again.
+ * Call it inside the move's transaction, holding the Device's row lock. Reminders count from here.
+ */
+export async function enqueueOpenIncidents(db: Db, deviceId: number, at: Date): Promise<number> {
+  const [open] = await db.query<(RowDataPacket & { id: number })[]>(
+    `SELECT i.id FROM incidents i WHERE i.device_id = ? AND i.ended_at IS NULL
+       AND NOT EXISTS (SELECT 1 FROM notifications n WHERE n.incident_id = i.id AND n.kind = 'opened')
+     ORDER BY i.started_at, i.id`,
+    [deviceId],
+  );
+  if (open.length === 0) return 0;
+  await db.query('UPDATE incidents SET last_reminded_at = ? WHERE id IN (?)', [at, open.map((i) => i.id)]);
+  return enqueueNotifications(db, open.map(({ id }) => ({ id, change: 'opened', created: false })), at);
+}
+
 interface RemindableRow extends RowDataPacket {
   id: number;
   deviceId: number;

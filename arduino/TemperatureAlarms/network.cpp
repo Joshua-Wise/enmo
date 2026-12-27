@@ -3,7 +3,10 @@
 #include <Arduino.h>
 #include <ESP8266WiFi.h>
 
+#include <algorithm>
+
 #include "config.h"
+#include "server.h"
 
 // The second network is optional: a config.h from before firmware 7 names none, and an empty
 // WIFI_SSID_2 is none too.
@@ -20,6 +23,15 @@ static const unsigned long BOOT_CONNECT_WAIT_MS = 20 * 1000UL;
 // connect is re-issued. The core's own auto reconnect covers most drops; this covers the stalls it
 // misses, and a network that is gone, without racing it.
 static const unsigned long TRY_NETWORK_MS = 30 * 1000UL;
+// How long the server may be silent on a joined network before the other is tried: a network can be up
+// and not reach the server (a missing firewall rule, someone else's access point under the same name).
+// Always room for four reports. Shorter on the fallback, so a board goes back to the first soon after
+// it works again, and few boards are on the fallback when a server that was down comes back.
+static const unsigned long FOUR_REPORTS_MS = 4 * REPORT_INTERVAL_SECONDS * 1000UL;
+static const unsigned long SILENT_ON_FIRST_MS = std::max(10 * 60 * 1000UL, FOUR_REPORTS_MS);
+static const unsigned long SILENT_ON_FALLBACK_MS = std::max(3 * 60 * 1000UL, FOUR_REPORTS_MS);
+// The most the link may take to close before the other network is joined.
+static const unsigned long LEAVE_WAIT_MS = 1000UL;
 
 struct Network {
   const char* ssid;
@@ -34,6 +46,7 @@ static char hostname[11] = "";  // "ESP_" + six hex digits + NUL
 static uint8_t current = 0;     // the index in NETWORKS of the network joined, or being tried
 static bool wasConnected = false;
 static unsigned long lastReconnectAt = 0;
+static unsigned long joinedAt = 0;  // when the network now joined came up
 
 const char* deviceHostname() {
   if (hostname[0] == '\0') {
@@ -80,6 +93,33 @@ static void startConnecting(uint8_t index) {
   }
 }
 
+static void markConnected(const __FlashStringHelper* how) {
+  wasConnected = true;
+  joinedAt = millis();
+  logConnected(how);
+}
+
+// True once the joined network has had its time and the server has not answered over it.
+static bool serverSilentHere() {
+  const unsigned long limit = current == 0 ? SILENT_ON_FIRST_MS : SILENT_ON_FALLBACK_MS;
+  return NETWORK_COUNT > 1 && millis() - joinedAt >= limit && serverSilentMs() >= limit;
+}
+
+// Leaves the joined network for the other one.
+static void leaveNetwork() {
+  Serial.print(F("wifi: no answer from the server over "));
+  printNetwork();
+  // Closed first and waited for: a status still "connected" would pass for having joined the other.
+  WiFi.disconnect();
+  const unsigned long leftAt = millis();
+  while (WiFi.status() == WL_CONNECTED && millis() - leftAt < LEAVE_WAIT_MS) delay(10);
+  wasConnected = false;
+  startConnecting((current + 1) % NETWORK_COUNT);
+  Serial.print(F(", trying "));
+  printNetwork();
+  Serial.println();
+}
+
 void networkBegin() {
   WiFi.persistent(false);   // do not wear the flash by saving credentials on every begin()
   WiFi.mode(WIFI_STA);      // never an access point, never a web server
@@ -96,8 +136,7 @@ void networkBegin() {
   }
   Serial.println();
   if (WiFi.status() == WL_CONNECTED) {
-    wasConnected = true;
-    logConnected(F("connected"));
+    markConnected(F("connected"));
   } else if (NETWORK_COUNT > 1) {
     Serial.println(F("wifi: not connected yet, will keep trying both networks in turn"));
   } else {
@@ -110,11 +149,10 @@ void networkBegin() {
 
 bool networkEnsureConnected() {
   if (WiFi.status() == WL_CONNECTED) {
-    if (!wasConnected) {
-      wasConnected = true;
-      logConnected(F("reconnected"));
-    }
-    return true;
+    if (!wasConnected) markConnected(F("reconnected"));
+    if (!serverSilentHere()) return true;
+    leaveNetwork();
+    return false;
   }
   if (wasConnected) {
     wasConnected = false;

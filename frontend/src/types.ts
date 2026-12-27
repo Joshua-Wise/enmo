@@ -330,8 +330,13 @@ export interface FirmwareEvent {
   type: 'firmware';
 }
 
+/** The stream is alive, and nothing else; every 25 s, so silence means it is not (lib/streamSilence.ts). */
+export interface HeartbeatEvent {
+  type: 'heartbeat';
+}
+
 /** Every message the live stream sends, told apart by `type`. */
-export type StreamEvent = ReadingEvent | FaultEvent | IncidentEvent | FirmwareEvent;
+export type StreamEvent = ReadingEvent | FaultEvent | IncidentEvent | FirmwareEvent | HeartbeatEvent;
 
 /** How many closets at a Campus are in one Condition at one level. */
 export interface ConditionCount extends Condition {

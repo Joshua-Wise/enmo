@@ -1,4 +1,4 @@
-import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
+import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 
 /**
  * Boards that report with the Device token but are not registered as Devices yet. Settings lists
@@ -19,13 +19,17 @@ export interface Sighting {
   address: string | null;
 }
 
-/** Records a report from an unregistered board; a hostname that is not ESP_ and six hex digits is ignored. */
-export async function notePending(pool: Pool, { hostname, reading, address }: Sighting): Promise<void> {
+/**
+ * Records a report from an unregistered board; a hostname that is not ESP_ and six hex digits is ignored.
+ * A caller that holds a connection passes that one, not the pool: requests that each hold one and wait
+ * for a second can take every connection there is, and then none is ever given back.
+ */
+export async function notePending(db: Pool | PoolConnection, { hostname, reading, address }: Sighting): Promise<void> {
   if (!HOSTNAME.test(hostname)) return;
-  const [[{ n }]] = await pool.query<RowDataPacket[]>('SELECT COUNT(*) AS n FROM pending_devices');
-  const known = await pool.query<RowDataPacket[]>('SELECT 1 FROM pending_devices WHERE hostname = ?', [hostname]);
+  const [[{ n }]] = await db.query<RowDataPacket[]>('SELECT COUNT(*) AS n FROM pending_devices');
+  const known = await db.query<RowDataPacket[]>('SELECT 1 FROM pending_devices WHERE hostname = ?', [hostname]);
   if (Number(n) >= MAX_PENDING && known[0].length === 0) return;
-  await pool.query(
+  await db.query(
     `INSERT INTO pending_devices (hostname, first_seen, last_seen, reports, last_temp_f, last_humidity, last_address)
      VALUES (?, UTC_TIMESTAMP(), UTC_TIMESTAMP(), 1, ?, ?, ?)
      ON DUPLICATE KEY UPDATE last_seen = UTC_TIMESTAMP(), reports = reports + 1,

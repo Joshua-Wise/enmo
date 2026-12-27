@@ -3,6 +3,8 @@ import type { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import type { RouteDeps } from '../deps';
 import { isDuplicateKey, isMissingForeignRow } from '../db';
 import { parseDevice, parseDeviceEdit } from '../deviceInput';
+import { isBench } from '../outbox';
+import { enqueueOpenIncidents } from '../outboxStore';
 import { forgetPending, HOSTNAME, listPending, setIgnored } from '../pendingDevices';
 
 export interface DeviceRow extends RowDataPacket {
@@ -28,7 +30,7 @@ export function toDevice({ id, hostname, closet, campusId, campusName, campusSho
 }
 
 /** Device routes: any signed-in user may list; adding, editing, deleting, and the rotation list need an Admin (auth.ts). */
-export function devicesRouter({ pool, config, auth, rotation, sightings }: RouteDeps): Router {
+export function devicesRouter({ pool, config, auth, rotation, sightings, now = () => new Date() }: RouteDeps): Router {
   const router = Router();
   const adminOnly = auth.admin;
 
@@ -137,7 +139,8 @@ export function devicesRouter({ pool, config, auth, rotation, sightings }: Route
   });
 
   // A Device's closet or campus can be corrected without losing its Readings. The hostname
-  // cannot: it is how the board identifies itself, so a replaced board is a new Device.
+  // cannot: it is how the board identifies itself, so a replaced board is a new Device. Moved off the
+  // Bench, its open incidents are emailed with the move: the Bench queued nothing for them (docs/adr/0008).
   router.patch('/:id', adminOnly, async (req, res, next) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
@@ -160,16 +163,32 @@ export function devicesRouter({ pool, config, auth, rotation, sightings }: Route
       values.push(parsed.campusId);
     }
     try {
-      const [result] = await pool.query<ResultSetHeader>(`UPDATE devices SET ${assignments.join(', ')} WHERE id = ?`, [
-        ...values,
-        id,
-      ]);
-      if (result.affectedRows === 0) {
+      const conn = await pool.getConnection();
+      let moved: DeviceRow | undefined;
+      try {
+        await conn.beginTransaction();
+        // The row lock ingest and the sweep take, so no incident opens or closes during the move.
+        const [before] = await conn.query<DeviceRow[]>(`${SELECT_DEVICES} WHERE d.id = ? FOR UPDATE OF d`, [id]);
+        if (before.length > 0) {
+          await conn.query(`UPDATE devices SET ${assignments.join(', ')} WHERE id = ?`, [...values, id]);
+          const [rows] = await conn.query<DeviceRow[]>(`${SELECT_DEVICES} WHERE d.id = ?`, [id]);
+          moved = rows[0];
+          if (config.notifications !== undefined && isBench(before[0].campusShortcode) && !isBench(moved.campusShortcode)) {
+            await enqueueOpenIncidents(conn, id, now());
+          }
+        }
+        await conn.commit();
+      } catch (error) {
+        await conn.rollback();
+        throw error;
+      } finally {
+        conn.release();
+      }
+      if (moved === undefined) {
         res.status(404).json({ error: 'Device not found' });
         return;
       }
-      const [rows] = await pool.query<DeviceRow[]>(`${SELECT_DEVICES} WHERE d.id = ?`, [id]);
-      res.json(toDevice(rows[0]));
+      res.json(toDevice(moved));
     } catch (error) {
       if (isMissingForeignRow(error)) {
         res.status(422).json({ error: 'That campus does not exist' });

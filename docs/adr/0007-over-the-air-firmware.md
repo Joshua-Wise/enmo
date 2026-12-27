@@ -50,3 +50,9 @@ The owner watched ESP_64533B take a build on the bench while refreshing the tab 
 - Losing `private.key` does not stop the boards, but the next update is USB for every board, with new keys. A leaked key is the same, plus a rotation of the Admin token if the server may also be in other hands.
 - Backups now hold the published image, which holds the WiFi password and the Device token; they were already kept owner-only.
 - The firmware grows by about 35 KB (the updater, the server module, and the roots); the 4 MB NodeMCU has room for two copies, which an update needs.
+
+## Update (2026-12-19): firmware 13
+
+- **The first check comes before the sensor.** It moves from 30 seconds after boot to the moment WiFi is up, and the sensor is started only after it, so a build that crashes on its sensor or its first report can still be replaced over the air.
+- **Three tries.** "At most once a minute, so a build it refuses cannot loop" did loop: one whole download and one flash erase a minute, for as long as the build was published. After three failed installs of one version the board ignores the nudge for it and leaves it to the hourly check. Withdrawing the build clears the count.
+- **No unsigned build by accident.** The sketch does not compile without `public.key` unless `config.h` says `ALLOW_UNSIGNED_BUILD` (CI does, and its builds are unsigned), and `bench.py` refuses to flash a binary that cannot be updated.

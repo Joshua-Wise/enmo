@@ -10,7 +10,7 @@ import type { Config } from '../config';
 import { isTimeZone, localDay, serverTimeZone, todayIn, type LocalDay } from '../localDay';
 import type { ReadingPayload } from '../sse';
 import { MonotonicStore } from '../monotonicStore';
-import { LATEST_READING_ID, lastReportAt, latestAllowed } from '../latestReading';
+import { LATEST_READINGS, lastReportAt, latestAllowed } from '../latestReading';
 import { notePending } from '../pendingDevices';
 import { onFallbackNetwork, parseDeviceInfo } from '../deviceInfo';
 import { cachedRelease, holdOnReport, offers } from '../firmwareStore';
@@ -170,7 +170,8 @@ export function readingsRouter({ pool, config, sse, ingest, listening, rotation,
         if (device === undefined) {
           await conn.rollback();
           // A board with the Device token that nobody has registered: listed in Settings to be adopted.
-          await notePending(pool, { hostname, reading: values, address: req.ip ?? null }).catch((error: unknown) =>
+          // On the connection held here (pendingDevices.ts); the rollback ended its transaction, so this commits.
+          await notePending(conn, { hostname, reading: values, address: req.ip ?? null }).catch((error: unknown) =>
             console.error('Could not list an unregistered board:', error instanceof Error ? error.message : error),
           );
           res.status(404).json({ error: `No device is registered with the hostname ${hostname}` });
@@ -326,16 +327,17 @@ interface DashboardRow extends RowDataPacket {
   wifiNetwork: number | null;
 }
 
-/** Every Device with its latest Reading, in one statement: one step back along the index per Device (latestReading.ts). */
-const SELECT_DASHBOARD = `
+/** Every Device with its latest Reading, in one statement: one jump along the index per Device (latestReading.ts, LATEST_READINGS). */
+export const SELECT_DASHBOARD = `
   SELECT d.id, d.hostname, d.closet,
          c.id AS campusId, c.name AS campusName, c.shortcode AS campusShortcode,
          r.temp_f AS tempF, r.humidity, r.recorded_at AS recordedAt,
          d.last_report_at AS lastReportAt, d.sensor_faults AS sensorFaults, d.wifi_network AS wifiNetwork
   FROM devices d
   JOIN campuses c ON c.id = d.campus_id
-  LEFT JOIN readings r ON r.id = (${LATEST_READING_ID})`;
-const ORDER_DASHBOARD = 'ORDER BY c.name, d.closet, d.hostname';
+  LEFT JOIN ${LATEST_READINGS} latest ON latest.device_id = d.id
+  LEFT JOIN readings r ON r.id = latest.id`;
+export const ORDER_DASHBOARD = 'ORDER BY c.name, d.closet, d.hostname';
 
 /** Whole seconds from `then` to `now` by the server's clock, never negative; null with no `then`. */
 const secondsSince = (then: Date | null, now: Date): number | null =>

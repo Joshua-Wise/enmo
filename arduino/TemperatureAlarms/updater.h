@@ -10,14 +10,14 @@
 // `update: refused, <reason>`, or `update: none newer for ESP_64533B (running 4)`.
 void updaterBegin();
 
-// Checks for a newer build when one is due (30 seconds after boot, then every hour, or at once when
-// the server has said one is waiting). Call from the loop while WiFi is up. Restarts the board when
+// Checks for a newer build when one is due (at the first call, then every hour, or at once when the
+// server has said one is waiting). Call from the loop while WiFi is up. Restarts the board when
 // it installs one.
 void updaterLoop();
 
 // The server's answer to a report said build `version` is waiting (0: none is): when it is newer
-// than this one, check at the next loop instead of at the hourly check (at most once a minute, so a
-// refused build cannot loop).
+// than this one, check at the next loop instead of at the hourly check, at most once a minute. A build
+// this board has failed to install three times is left to the hourly check.
 void updaterOffered(long version);
 
 // How the last check went, for the next Reading: "none newer", "failed, ...", "skipped, ..." (no

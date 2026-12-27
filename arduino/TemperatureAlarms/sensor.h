@@ -17,6 +17,7 @@ const char* sensorType();
 
 // Fills `out` and returns true, or logs why the sample was skipped and returns false.
 // A failed read (unplugged sensor, bad wire, read too soon, a garbled I2C answer) comes back as NaN;
-// it is never sent as a zero. A failed read is tried once more, 2 s later (the DHT sensors'
+// it is never sent as a zero. Values no closet has, or the server would refuse, are a failed read too:
+// a failing DHT can pass its own checksum with them. A failed read is tried once more, 2 s later (the DHT sensors'
 // minimum), so one hiccup is not a fault.
 bool sensorRead(Sample& out);

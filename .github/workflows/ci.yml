@@ -156,6 +156,8 @@ jobs:
           # config.example.h with only the sensor changed: placeholder WiFi, server, and Device token.
           sed "s/^#define SENSOR_TYPE .*/#define SENSOR_TYPE $SENSOR/" "$sketch/config.example.h" > "$sketch/config.h"
           grep -qx "#define SENSOR_TYPE $SENSOR" "$sketch/config.h"
+          # CI has no signing key, and these builds are never published to a board.
+          echo "#define ALLOW_UNSIGNED_BUILD" >> "$sketch/config.h"
           arduino-cli compile --fqbn esp8266:esp8266:nodemcuv2 --output-dir "build/$SENSOR" "$sketch" | tee compile.log
           # RAM, IRAM (the tight one, see the README), and flash on the run's summary page.
           { echo "### Firmware, $SENSOR"; echo '```'; grep -E '^\. ' compile.log || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

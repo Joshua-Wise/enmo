@@ -6,13 +6,13 @@
 
 import { TEST_ADMIN_TOKEN } from './server';
 
-export type SseEvent = { kind: 'comment'; text: string } | { kind: 'message'; event: string; data: string } | { kind: 'retry'; ms: number };
+export type SseEvent = { kind: 'comment'; text: string } | { kind: 'heartbeat' } | { kind: 'message'; event: string; data: string } | { kind: 'retry'; ms: number };
 
 export interface SseClient {
   readonly response: Response;
   /** The next event on the stream, or a rejection if none arrives within the timeout. */
   next(timeoutMs?: number): Promise<SseEvent>;
-  /** The next message (skipping comments), parsed as JSON. */
+  /** The next message (skipping comments and heartbeats), parsed as JSON. */
   nextMessage<T>(timeoutMs?: number): Promise<T>;
   /** Every event that arrives during the window. */
   collect(windowMs: number): Promise<SseEvent[]>;
@@ -35,6 +35,7 @@ function parseBlock(block: string): SseEvent {
   }
   if (data.length === 0 && retry !== undefined) return { kind: 'retry', ms: retry };
   if (data.length === 0) return { kind: 'comment', text: comments.join('\n') };
+  if (event === 'message' && data.join('\n') === '{"type":"heartbeat"}') return { kind: 'heartbeat' };
   return { kind: 'message', event, data: data.join('\n') };
 }
 

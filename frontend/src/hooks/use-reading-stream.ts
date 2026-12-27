@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { getSession, openDashboardStream } from '@/api';
 import { setSession } from '@/lib/session';
 import { routeStreamMessage, type StreamHandlers } from '@/lib/streamMessage';
+import { watchSilence } from '@/lib/streamSilence';
 
 /**
  * connecting: no stream yet. live: Readings arrive as they happen.
@@ -24,7 +25,9 @@ const CHECK_SESSION_EVERY_MS = 10_000;
  * component is mounted. Each message goes to the handler for its type; a page ignores the rest.
  * The browser's EventSource retries a dropped connection by itself; the one case it
  * gives up on (a non-200 answer, as from a proxy mid-restart) is reopened here after a
- * pause, so a dashboard on a wall screen never needs a hand. The server also ends the stream of a
+ * pause, so a dashboard on a wall screen never needs a hand. A stream that dies without closing (the
+ * server lost power, a switch dropped the connection) gives the browser nothing to notice, so one that
+ * goes silent past its heartbeat is closed and opened again here too. The server also ends the stream of a
  * session that has ended (signed out, disabled, expired), and refuses its reconnect: each drop asks
  * who is signed in, and a 401 takes the page to sign-in (api.ts).
  */
@@ -50,15 +53,21 @@ export function useReadingStream({ onReading, onFault, onIncident, onFirmware, o
     };
 
     const open = () => {
+      clearTimeout(reopenTimer);
+      silence.heard();
       stream = openDashboardStream();
       stream.onopen = () => {
+        silence.heard();
         setStatus('live');
         if (dropped) {
           dropped = false;
           handlers.current.onReconnect();
         }
       };
-      stream.onmessage = (message: MessageEvent<string>) => routeStreamMessage(message.data, handlers.current);
+      stream.onmessage = (message: MessageEvent<string>) => {
+        silence.heard();
+        routeStreamMessage(message.data, handlers.current);
+      };
       stream.onerror = () => {
         dropped = true;
         setStatus('reconnecting');
@@ -68,9 +77,17 @@ export function useReadingStream({ onReading, onFault, onIncident, onFirmware, o
         }
       };
     };
+    const silence = watchSilence(() => {
+      dropped = true;
+      setStatus('reconnecting');
+      checkSession();
+      stream?.close();
+      open();
+    });
     open();
 
     return () => {
+      silence.stop();
       clearTimeout(reopenTimer);
       stream?.close();
     };

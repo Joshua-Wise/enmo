@@ -9,7 +9,7 @@
 
 // A second network to fall back to, or "" for none. A board that cannot join the first tries this
 // one, the two in turn, 30 seconds each, until one joins, and stays on whichever joined until it
-// drops. The password works as the first's: empty for an open network. Both must reach SERVER_URL.
+// drops or the server stops answering over it. The password works as the first's: empty for an open network. Both must reach SERVER_URL.
 // A board on this one says so with every report: a note on its Dashboard card, never a Condition
 // or an email. To move boards to a new network over the air, name the new one here, then publish a
 // later build that names it first (README, "The fallback network").
@@ -24,12 +24,6 @@
 // for production boards" checks before flashing. On a desk, the Compose stack is http://<host>
 // (add :PORT only if WEB_PORT was changed).
 #define SERVER_URL "https://YOUR_DOMAIN"
-
-// A second server to fall back to, or "" for none. A board whose reports SERVER_URL does not take
-// twice in a row (no answer, the token refused, the Device not registered there, a server error)
-// moves to this one, and after an hour there tries SERVER_URL again. Both take the same Device token
-// and need the Device registered; the board updates over the air from whichever it is on.
-#define SERVER_URL_2 ""
 
 // Must match DEVICE_TOKEN in the backend .env (docs/adr/0003).
 #define DEVICE_TOKEN "change-me-device"
@@ -53,3 +47,8 @@
 // How often a Reading is sent. Must match REPORT_INTERVAL_SECONDS in the backend
 // .env, which is 30 unless changed there. The DHT sensors cannot sample faster than every 2 s.
 #define REPORT_INTERVAL_SECONDS 30
+
+// Leave this out of every board that goes into a closet. Without public.key in the sketch folder a build
+// can never be updated over the air, so it does not compile unless this says that is meant (a board
+// on a desk).
+// #define ALLOW_UNSIGNED_BUILD

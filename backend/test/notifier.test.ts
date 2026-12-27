@@ -243,6 +243,64 @@ describe('email notifications: the outbox and the sender (docs/adr/0008)', () =>
       assert.equal(relay.received.length, 0);
     });
 
+    const move = (device: Device, campusId: number, closet = 'IDF 2') =>
+      fetch(client.devices.url(`/${device.id}`), { ...asAdmin(), method: 'PATCH', body: JSON.stringify({ campusId, closet }) });
+
+    test('a Device moved off the Bench with an incident still open is emailed then, once, and its close after', async () => {
+      const bench = await client.campuses.create('Bench', 'bench');
+      const real = await client.campuses.create('Central High', 'CHS');
+      const device = await registerDevice('ESP_A1B2C3', bench, 'Unassigned');
+      const now = new Date();
+      await readingAt(device.id, new Date(now.getTime() - 10 * MINUTE));
+      await sweep(now);
+      assert.deepEqual(await outbox(), []);
+
+      assert.equal((await move(device, real.id)).status, 200);
+      assert.deepEqual((await outbox()).map((r) => r.kind), ['opened']);
+      await sweep(new Date(now.getTime() + DAY_MS));
+      assert.deepEqual((await outbox()).map((r) => r.kind), ['opened']);
+      await pass();
+      assert.equal(relay.received.length, 1);
+
+      await postReading(72);
+      assert.deepEqual((await outbox()).map((r) => r.kind), ['opened', 'closed']);
+    });
+
+    test('every incident open at the move is emailed, and a reminder then waits a whole period', async () => {
+      await serve(notifyingConfig(relay, { remindHours: 4 }));
+      const bench = await client.campuses.create('Bench', 'bench');
+      const real = await client.campuses.create('Central High', 'CHS');
+      const device = await registerDevice('ESP_A1B2C3', bench, 'Unassigned');
+      await postReading(95);
+      await pool.query('UPDATE incidents SET started_at = started_at - INTERVAL 3 DAY');
+      assert.equal((await move(device, real.id)).status, 200);
+      const now = new Date();
+      await sweep(new Date(now.getTime() + MINUTE));
+      assert.deepEqual((await outbox()).map((r) => [r.kind, r.level]), [['opened', 'critical']]);
+    });
+
+    test('a move between Campuses, to the Bench, or on it queues nothing, nor does one back whose opening was emailed', async () => {
+      const bench = await client.campuses.create('Bench', 'bench');
+      const one = await client.campuses.create('Central High', 'CHS');
+      const two = await client.campuses.create('North Middle', 'NMS');
+      const device = await registerDevice('ESP_A1B2C3', one);
+      await postReading(95);
+      const opened = (await outbox()).length;
+      assert.equal(opened, 1);
+      for (const campus of [two, bench, bench, one]) assert.equal((await move(device, campus.id)).status, 200);
+      assert.equal((await outbox()).length, opened);
+    });
+
+    test('a move that is refused queues nothing and moves nothing', async () => {
+      const bench = await client.campuses.create('Bench', 'bench');
+      const device = await registerDevice('ESP_A1B2C3', bench, 'Unassigned');
+      await postReading(95);
+      assert.equal((await move(device, 999_999)).status, 422);
+      assert.equal((await move({ ...device, id: 999_999 }, bench.id)).status, 404);
+      assert.deepEqual(await outbox(), []);
+      assert.equal((await client.devices.list())[0].closet, 'Unassigned');
+    });
+
     test('with notifications off nothing is queued, from ingest or the sweep', async () => {
       await serve(testConfig());
       const device = await registerDevice();

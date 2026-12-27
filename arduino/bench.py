@@ -225,14 +225,47 @@ def default_binary(sketch_dir: str = SKETCH_DIR) -> str:
     return max(exports, key=os.path.getmtime)
 
 
+# Both are in the image as plain text: the marker the server reads a published build's version from, and
+# the boot line of a build that installs updates (arduino/TemperatureAlarms/updater.cpp).
+VERSION_MARKER = re.compile(rb"TA-FIRMWARE-VERSION=(\d+)")
+UPDATES_ON = "update: on, signed builds only"
+VERSION_DEFINE = re.compile(r"^#define FIRMWARE_VERSION (\d+)", re.MULTILINE)
+
+
+def binary_version(binary: str) -> int | None:
+    """The firmware version the image carries; None when it has no marker."""
+    with open(binary, "rb") as handle:
+        match = VERSION_MARKER.search(handle.read())
+    return int(match.group(1)) if match else None
+
+
+def sketch_version(sketch_dir: str = SKETCH_DIR) -> int:
+    """`FIRMWARE_VERSION` in the sketch's version.h."""
+    with open(os.path.join(sketch_dir, "version.h"), encoding="utf-8") as handle:
+        match = VERSION_DEFINE.search(handle.read())
+    if match is None:
+        raise BenchError("version.h names no FIRMWARE_VERSION")
+    return int(match.group(1))
+
+
 def binary_problem(binary: str, sketch_dir: str = SKETCH_DIR) -> str | None:
-    """Why the binary must not be flashed: missing, or older than a source file. None when it is fine."""
+    """Why the binary must not be flashed, or None when it is fine.
+
+    Missing, older than a source file, not the sketch's firmware version, or built without
+    `public.key`: that one works until the first update over the air, which it never takes.
+    """
     if not os.path.isfile(binary):
         return f"the binary is missing: {binary} (Sketch > Export Compiled Binary in the IDE)"
     built_at = os.path.getmtime(binary)
     for name in sorted(os.listdir(sketch_dir)):
         if name.endswith(SOURCE_SUFFIXES) and os.path.getmtime(os.path.join(sketch_dir, name)) > built_at:
             return f"the binary is older than {name}: export it again"
+    version, wanted = binary_version(binary), sketch_version(sketch_dir)
+    if version != wanted:
+        return f"the binary is firmware {version or 'of no version'}, and version.h says {wanted}: export it again, or give the right one with --bin"
+    with open(binary, "rb") as handle:
+        if UPDATES_ON.encode() not in handle.read():
+            return "the binary can never be updated over the air: it was built without public.key. Put the signing keys in the sketch folder (README, Updating boards over the air) and export it again"
     return None
 
 
@@ -243,12 +276,27 @@ WIFI_CONNECTED_LINE = re.compile(r"^wifi: (re)?connected")
 SENSOR_LINE = re.compile(r"^sensor: -?\d+(\.\d+)? F, \d+ %")
 REPORT_LINE = re.compile(r"^report: (\d{3}|failed)\b")
 REPORT_CREATED = "report: 201 created"
+FIRMWARE_LINE = re.compile(r"^firmware: TA-FIRMWARE-VERSION=(\d+)")
+UPDATES_OFF = "update: off"
+DOWNLOADING_LINE = re.compile(r"^update: .*offered, downloading")
 
+STOP_UNSIGNED = "the binary can never be updated over the air: it was built without public.key. Put the signing keys in the sketch folder and export it again"
 STOP_BINARY = "the Device token in the binary is not the server's DEVICE_TOKEN: fix config.h and export the binary again"
 STOP_WIFI = "the first board never joined WiFi: fix the SSID or password in config.h and export the binary again (or start with another board, if this one is suspect)"
 STOP_SERVER = "the server is unreachable from the bench WiFi: fix the server (or SERVER_URL in the binary; over https, a certificate that does not chain to a Let's Encrypt root or name SERVER_URL's host, or no time from the server yet, fails the same way)"
-# A report status that stops the batch, and what it says to fix. Neither is the board's fault.
-BATCH_STOP_STATUSES = {"401": STOP_BINARY, "failed": STOP_SERVER}
+STOP_ELSEWHERE = "the server the board reports to does not know it, though it was just registered at --server: SERVER_URL in the binary is another server"
+STOP_SERVER_FAULT = "the server answers with a fault of its own ({status}): check the stack (deploy.sh status, deploy.sh logs), then start again"
+
+
+def batch_stop(status: str) -> str | None:
+    """What to fix for a report status that is never the board's fault, or None for any other."""
+    if status == "401":
+        return STOP_BINARY
+    if status == "404":
+        return STOP_ELSEWHERE
+    if status.startswith("5"):
+        return STOP_SERVER_FAULT.format(status=status)
+    return None
 
 
 @dataclass(frozen=True)
@@ -262,28 +310,43 @@ class Verdict:
 
 def is_decisive(line: str) -> bool:
     """A line after which more serial cannot change the verdict, so the read may end early."""
-    match = REPORT_LINE.match(line)
-    return line.startswith(REPORT_CREATED) or bool(match and match.group(1) in BATCH_STOP_STATUSES)
+    # A report that failed, or met a server mid-restart, may be followed by one that is accepted.
+    return line.startswith((REPORT_CREATED, "report: 401", UPDATES_OFF))
 
 
-def judge(lines: list[str], hostname: str, first_board: bool) -> Verdict:
+def judge(lines: list[str], hostname: str, first_board: bool, server_proven: bool = False, version: int | None = None) -> Verdict:
     """The bench verdict for one board's serial log, read for the check window after a reset.
 
-    PASS needs the derived hostname on a `device:` line, `wifi: connected`, a numeric `sensor:`
-    line, and `report: 201 created`. A STOP is a fault of the batch, not the board: the binary,
-    the WiFi, or the server.
+    PASS needs the derived hostname on a `device:` line, updates on, firmware `version` (when given),
+    `wifi: connected`, a numeric `sensor:` line, and `report: 201 created`, at the first report or
+    the second. A STOP is a fault of the batch, not the board: the binary, the WiFi, or the server.
+    No answer at all is the server's fault until a board has been accepted in this run
+    (`server_proven`), and after that this board's.
     """
     statuses = [match.group(1) for match in map(REPORT_LINE.match, lines) if match]
-    for status, reason in BATCH_STOP_STATUSES.items():
-        if status in statuses:
+    if any(line.startswith(UPDATES_OFF) for line in lines):
+        return Verdict("STOP", STOP_UNSIGNED)
+    if statuses and "201" not in statuses:
+        reason = batch_stop(statuses[-1])
+        if reason is None and set(statuses) == {"failed"} and not server_proven:
+            reason = STOP_SERVER
+        if reason:
             return Verdict("STOP", reason)
     devices = [match.group(1) for match in map(DEVICE_LINE.match, lines) if match]
     if not devices:
         return Verdict("FAIL", "did not boot")
     if hostname not in devices:
         return Verdict("FAIL", f"serial says {devices[-1]}")
+    versions = [int(match.group(1)) for match in map(FIRMWARE_LINE.match, lines) if match]
+    # Any of them: a newer release for every Device is installed at boot, and the board then says that one.
+    if version is not None and versions and version not in versions:
+        return Verdict("FAIL", f"serial says firmware {versions[-1]}, not {version}")
     if not any(WIFI_CONNECTED_LINE.match(line) for line in lines):
         return Verdict("STOP", STOP_WIFI) if first_board else Verdict("FAIL", "no wifi")
+    if not any(line.startswith(UPDATES_ON) for line in lines):
+        return Verdict("FAIL", "no update line on serial")
+    if "201" not in statuses and any(DOWNLOADING_LINE.match(line) for line in lines):
+        return Verdict("FAIL", "was installing a newer release over the air: plug it in again")
     if not any(SENSOR_LINE.match(line) for line in lines):
         return Verdict("FAIL", "bad sensor")
     if "201" in statuses:
@@ -458,11 +521,14 @@ def check_board(
     campus_id: int,
     is_first_board: Callable[[], bool],
     progress: Callable[[str], None] = lambda message: None,
+    is_server_proven: Callable[[], bool] = lambda: False,
+    version: int | None = None,
 ) -> BoardResult:
     """Identify, register, flash, and bench-check the board on one port. Never raises: a fault is an ERROR row.
 
-    `is_first_board` is asked when the serial log is judged, not when the board was plugged in:
-    on a hub, another board may have proven the WiFi credentials in the meantime.
+    `is_first_board` and `is_server_proven` are asked when the serial log is judged, not when the
+    board was plugged in: on a hub, another board may have proven the WiFi credentials or the server
+    in the meantime.
     """
     result = BoardResult(port=port, verdict=Verdict("ERROR", ""))
     try:
@@ -474,7 +540,11 @@ def check_board(
         progress(result.line_so_far("flashing"))
         result.flashed = "not flashed"
         problem = ""
-        for baud in FLASH_BAUDS:
+        for attempt, baud in enumerate(FLASH_BAUDS):
+            # A hub socket can keep its port name from one board to the next: never flash the next board
+            # under this one's name.
+            if attempt > 0 and tools.read_mac(port) != result.mac:
+                raise BenchError("the board was swapped for another during the flash: plug both in again")
             try:
                 tools.flash(port, binary, baud)
                 result.flashed = "flashed"
@@ -486,7 +556,12 @@ def check_board(
         progress(result.line_so_far(f"checking for {CHECK_SECONDS} s"))
         lines = tools.serial_lines(port, CHECK_SECONDS, is_decisive)
         result.wifi_joined = any(WIFI_CONNECTED_LINE.match(line) for line in lines)
-        result.verdict = judge(lines, result.hostname, is_first_board())
+        result.verdict = judge(lines, result.hostname, is_first_board(), is_server_proven(), version)
+        if result.verdict == Verdict("FAIL", "report failed"):
+            try:
+                server.health()  # gone for this laptop too: the server died mid-batch, and the board may be good
+            except BenchError:
+                result.verdict = Verdict("STOP", STOP_SERVER)
     except BenchError as error:
         result.verdict = Verdict("ERROR", str(error))
     if result.mac:
@@ -499,7 +574,7 @@ def record_on_sheet(result: BoardResult, inventory: Inventory) -> None:
     on_sheet = inventory.find(result.mac) is not None
     try:
         row = inventory.record(result.mac, result.hostname, result.flashed == "flashed", result.verdict)
-    except (BenchError, OSError) as error:
+    except (BenchError, OSError, ValueError, LookupError) as error:  # the last two: re-saved by Excel in another encoding, a renamed column
         result.verdict = Verdict(result.verdict.kind, f"{result.verdict.reason} (sheet not updated: {error})".strip())
         return
     if not on_sheet:
@@ -615,6 +690,7 @@ class Watcher:
         log: BenchLog,
         campus_id: int,
         list_ports: Callable[[], list[str]] = list_serial_ports,
+        version: int | None = None,
     ):
         self.tools = tools
         self.server = server
@@ -626,6 +702,8 @@ class Watcher:
         self.seen: list[Seen] = []
         self.stop_reason: str | None = None
         self._wifi_proven = False
+        self._server_proven = False  # a board's Reading was accepted in this run
+        self.version = version
         self._stop = threading.Event()
         self._state_lock = threading.Lock()
         self._print_lock = threading.Lock()
@@ -640,6 +718,7 @@ class Watcher:
             result = check_board(
                 port, self.tools, self.server, self.inventory, self.binary, self.campus_id,
                 is_first_board=lambda: not self._wifi_proven, progress=self.say,
+                is_server_proven=lambda: self._server_proven, version=self.version,
             )
         except Exception as error:  # a fault in the watcher itself must not take the batch down silently
             result = BoardResult(port=port, verdict=Verdict("ERROR", f"{type(error).__name__}: {error}"))
@@ -648,11 +727,16 @@ class Watcher:
                 self.seen.append(result.seen)
             if result.wifi_joined:
                 self._wifi_proven = True
+            if result.verdict.kind == "PASS":
+                self._server_proven = True
             if result.verdict.kind == "STOP":
                 self.stop_reason = result.verdict.reason
                 self._stop.set()
-        self.log.append(result.row_for_log())
-        self.say(result.line())
+        self.say(result.line())  # before the log, which may be open in Excel
+        try:
+            self.log.append(result.row_for_log())
+        except OSError as error:
+            self.say(f"{port}  not in the log, {self.log.path}: {error}")
 
     def run(self) -> int:
         """Watch until Ctrl-C or a batch stop; the exit code is 1 after a batch stop."""
@@ -733,8 +817,9 @@ def main(argv: list[str] | None = None) -> int:
     except BenchError as error:
         print(f"bench: not starting: {error}", file=sys.stderr)
         return 2
-    print(f"Server {server.base_url} is up; Bench Campus id {campus_id}. Binary: {binary}. Sheet: {len(inventory.rows)} boards.", flush=True)
-    watcher = Watcher(EspTools(), server, inventory, binary, BenchLog(args.inventory), campus_id)
+    version = binary_version(binary)
+    print(f"Server {server.base_url} is up; Bench Campus id {campus_id}. Binary: {binary}, firmware {version}. Sheet: {len(inventory.rows)} boards.", flush=True)
+    watcher = Watcher(EspTools(), server, inventory, binary, BenchLog(args.inventory), campus_id, version=version)
     return watcher.run()
 
 

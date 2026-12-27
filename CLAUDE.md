@@ -22,7 +22,7 @@ Single-context: `CONTEXT.md` and `docs/adr/` at the repo root. See `docs/agents/
 
 ## Commits
 
-Commit only when asked. Feature work goes on its own branch (`feat/<feature>`), one commit per ticket, then back onto the working branch with `git merge --no-ff` (message `Merge feat/<feature>: <summary>`), so the history graph shows each feature as a branch. Small one-off fixes may go straight on the working branch. Then push the working branch and bring it to `master` through a GitHub PR merged with a merge commit (`gh pr merge --merge`, never squash or rebase), so `master` always ends up with everything. Never rewrite pushed history: the test server pulls the working branch.
+Commit only when asked. Feature work goes on its own branch (`feat/<feature>`), one commit per ticket, then back onto the working branch with `git merge --no-ff` (message `Merge feat/<feature>: <summary>`), so the history graph shows each feature as a branch. Small one-off fixes may go straight on the working branch. Every PR links an issue (`Closes #N` or `Part of #N`; CONTRIBUTING.md), one finding per issue and PR. Then push the working branch and bring it to `master` through a GitHub PR merged with a merge commit (`gh pr merge --merge`, never squash or rebase), so `master` always ends up with everything. Never rewrite pushed history: the test server pulls the working branch.
 
 ## Deploy
 

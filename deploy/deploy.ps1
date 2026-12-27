@@ -18,6 +18,13 @@ $RepoDir = Split-Path -Parent $ScriptDir
 $EnvPath = Join-Path $RepoDir '.env'
 $ExamplePath = Join-Path $RepoDir '.env.example'
 $BackupDir = Join-Path $RepoDir 'backups'
+# Holds the name of the backup to go back to, from the moment restore empties the database until the
+# restored one is whole. While it is there the database is not to be started on, or backed up.
+$RestoreMark = Join-Path $BackupDir '.restore-unfinished'
+# The backup this run made, if any (Invoke-Backup), and the version it is upgrading from (Invoke-BackupBeforeUpgrade).
+$LastBackup = ''
+$LastBackupAt = ''
+$PreviousVersion = ''
 $DbName = 'temperature_alarms'
 $Secrets = @('ADMIN_TOKEN', 'DEVICE_TOKEN', 'DB_PASSWORD', 'DB_ROOT_PASSWORD')
 $Tunables = @('REPORT_INTERVAL_SECONDS', 'RETENTION_DAYS', 'HOT_WARNING_F', 'HOT_CRITICAL_F', 'COLD_WARNING_F', 'DRY_WARNING_PERCENT', 'MISSED_REPORTS_BEFORE_OFFLINE', 'TZ', 'DB_BUFFER_POOL_SIZE', 'NOTIFY_COALESCE_SECONDS', 'NOTIFY_TO_ALL')
@@ -45,7 +52,7 @@ $O = @{
     Reveal = $false; Reconfigure = $false; Wipe = $false; Confirm = ''; Follow = $false; Tail = '200'
     Service = ''; Hosts = @(); Servers = ''; Dir = 'temperature-alarms'; Repo = ''; Branch = ''
     SshOpts = $env:DEPLOY_SSH_OPTS; Pass = @(); Bootstrap = $false; At = '02:00'; Down = $false
-    Finish = $false; Force = $false; Only = ''; User = ''
+    NoBackup = $false; Finish = $false; Force = $false; Only = ''; User = ''
     SmtpHost = ''; SmtpPort = ''; SmtpSecure = ''; SmtpUser = ''; NotifyFrom = ''; NotifyTo = ''; PublicUrl = ''; NotifyRemindHours = ''
     NotifyMonthlyReport = ''; NotifyQuietHours = ''; NotifyQuietWeekends = ''
 }
@@ -72,8 +79,9 @@ Usage: deploy\deploy.ps1 [action] [options]
 With no action at a console, shows a menu. Actions:
   preflight          Check Docker, Compose v2, Linux containers, the web port, and disk space
   install            Create .env from .env.example with generated secrets (keeps an existing one)
-  deploy             Install if needed, optionally git pull, build and start, wait for healthy,
-                     check /api/health through web. Also the upgrade. Safe to repeat.
+  deploy             Optionally git pull, install if needed, back up the database when the version
+                     changes, build and start, wait for healthy, check /api/health through web.
+                     Also the upgrade. Safe to repeat.
   status             Containers and the health check
   logs               Recent logs (--follow, --service api|web|db, --tail N)
   backup             mysqldump to backups\<project>_<time>.sql.gz; records when in the database,
@@ -115,7 +123,8 @@ Options:
       --web-port PORT   The published port, or ADDR:PORT (install, deploy)
       --set KEY=VALUE   A tunable from .env.example (repeatable; install, deploy), or
                         TRUST_PROXY=ADDR[,ADDR] behind a TLS proxy (DEPLOYMENT.md)
-      --reconfigure     Apply --web-port/--set/--smtp-*/--notify-* to an existing .env (secrets are kept)
+      --reconfigure     Apply --web-port/--set/--smtp-*/--notify-* to an existing .env (secrets are kept).
+                        Without it, deploy stops if they differ from .env, and install leaves .env alone
 Email notifications (install, deploy; DEPLOYMENT.md, Email notifications). Off unless --smtp-host:
       --smtp-host HOST    The district's SMTP relay; `off` turns email off and clears the rest
       --smtp-port PORT    Default 587, or 465 with --smtp-secure tls
@@ -134,6 +143,7 @@ Email notifications (install, deploy; DEPLOYMENT.md, Email notifications). Off u
                           fault still go at once (off by default)
       --notify-quiet-weekends on|off  Hold warning emails all Saturday and Sunday too
       --pull / --no-pull  git pull --ff-only before deploy (asked when interactive)
+      --no-backup       deploy: upgrade without backing up the database first
       --reveal          Print tokens in full (info)
       --confirm TEXT    Answer a typed confirmation non-interactively: the project name
       --wipe            uninstall also deletes the database volume
@@ -186,6 +196,7 @@ function Read-Args([string[]]$List) {
                 { $_ -like 'smtppassword*' } { Fail 'the SMTP password is never taken on the command line: give --smtp-user, then type it at the hidden prompt, or with --yes send it as the first line of stdin' }
                 'pull' { $O.Pull = $true; $O.Pass += '--pull' }
                 'nopull' { $O.Pull = $false; $O.Pass += '--no-pull' }
+                'nobackup' { $O.NoBackup = $true; $O.Pass += '--no-backup' }
                 'reveal' { $O.Reveal = $true; $O.Pass += '--reveal' }
                 'confirm' { $takesValue = $true; $O.Confirm = $next; $O.Pass += @('--confirm', $next) }
                 'wipe' { $O.Wipe = $true; $O.Pass += '--wipe' }
@@ -272,21 +283,42 @@ function Get-EnvValue([string]$Key) {
     return $value
 }
 
-function Set-EnvValue([string]$Key, [string]$Value) {
-    $out = New-Object System.Collections.Generic.List[string]
-    $done = $false
-    $hasLive = @(Read-Lines $EnvPath | Where-Object { $_.StartsWith("$Key=") }).Count -gt 0
-    foreach ($line in (Read-Lines $EnvPath)) {
-        if ($line.StartsWith("$Key=")) {
-            if (-not $done) { $out.Add("$Key=$Value"); $done = $true }
-            continue
+# Set-EnvValues KEY VALUE KEY VALUE ...: replaces each KEY= (or a commented "# KEY="), else appends, all in
+# one write. The new file is written beside .env, read back, and only then put in its place, so a full disk
+# or a killed script leaves the old .env, never an empty one or half a change.
+function Set-EnvValues([string[]]$Pairs) {
+    $tmp = "$EnvPath.$PID.tmp"
+    try {
+        $lines = @([IO.File]::ReadAllLines($EnvPath))
+        for ($p = 0; $p -lt $Pairs.Count; $p += 2) {
+            $key = $Pairs[$p]; $value = $Pairs[$p + 1]
+            $out = New-Object System.Collections.Generic.List[string]
+            $done = $false
+            $hasLive = @($lines | Where-Object { $_.StartsWith("$key=") }).Count -gt 0
+            foreach ($line in $lines) {
+                if ($line.StartsWith("$key=")) {
+                    if (-not $done) { $out.Add("$key=$value"); $done = $true }
+                    continue
+                }
+                if (-not $hasLive -and -not $done -and $line -match "^#\s*$key=") { $out.Add("$key=$value"); $done = $true; continue }
+                $out.Add($line)
+            }
+            if (-not $done) { $out.Add("$key=$value") }
+            $lines = $out.ToArray()
         }
-        if (-not $hasLive -and -not $done -and $line -match "^#\s*$Key=") { $out.Add("$Key=$Value"); $done = $true; continue }
-        $out.Add($line)
+        Write-Lines $tmp $lines
+        if (([IO.File]::ReadAllLines($tmp) -join "`n") -cne ($lines -join "`n")) { throw 'it was written short' }
+        # Replace keeps the access list Protect-EnvFile gave .env; elsewhere the mode is set before the rename.
+        if ($OnWindows) { [IO.File]::Replace($tmp, $EnvPath, [NullString]::Value) }
+        else { & chmod 600 $tmp; Move-Item -LiteralPath $tmp -Destination $EnvPath -Force -ErrorAction Stop }
     }
-    if (-not $done) { $out.Add("$Key=$Value") }
-    Write-Lines $EnvPath $out.ToArray()
+    catch {
+        $why = $_.Exception.Message
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        Fail "cannot write .env ($why); it is unchanged"
+    }
 }
+function Set-EnvValue([string]$Key, [string]$Value) { Set-EnvValues @($Key, $Value) }
 
 function New-Secret {
     $bytes = New-Object byte[] 32
@@ -438,25 +470,27 @@ function Read-SmtpPassword([string]$User, [bool]$HasCurrent) {
 # Turns email notifications off: every setting of the group emptied, since one left set without
 # SMTP_HOST stops api from starting.
 function Clear-Notify {
-    foreach ($k in $NotifyKeys) { if (Get-EnvValue $k) { Set-EnvValue $k '' } }
+    $pairs = @()
+    foreach ($k in $NotifyKeys) { if (Get-EnvValue $k) { $pairs += @($k, '') } }
+    if ($pairs.Count -gt 0) { Set-EnvValues $pairs }
 }
 
 # The whole group at once. An empty port, security mode, reminder period, monthly report, or quiet hours
 # setting leaves the backend's default (587, starttls, no reminders, no monthly report, no quiet hours); an
 # empty user drops the login.
 function Write-Notify([string]$SmtpHost, [string]$Port, [string]$Secure, [string]$User, [string]$Password, [string]$From, [string]$To, [string]$Url, [string]$Remind, [string]$Monthly, [string]$Quiet, [string]$Weekends) {
-    Set-EnvValue 'SMTP_HOST' $SmtpHost
-    if ($Port -or (Get-EnvValue 'SMTP_PORT')) { Set-EnvValue 'SMTP_PORT' $Port }
-    if ($Secure -or (Get-EnvValue 'SMTP_SECURE')) { Set-EnvValue 'SMTP_SECURE' $Secure }
-    if ($User) { Set-EnvValue 'SMTP_USER' $User; Set-EnvValue 'SMTP_PASSWORD' "'$Password'" }
-    else { Set-EnvValue 'SMTP_USER' ''; Set-EnvValue 'SMTP_PASSWORD' '' }
-    Set-EnvValue 'NOTIFY_FROM' $From
-    Set-EnvValue 'NOTIFY_TO' $To
-    Set-EnvValue 'PUBLIC_URL' $Url
-    if ($Remind -or (Get-EnvValue 'NOTIFY_REMIND_HOURS')) { Set-EnvValue 'NOTIFY_REMIND_HOURS' $Remind }
-    if ($Monthly -or (Get-EnvValue 'NOTIFY_MONTHLY_REPORT')) { Set-EnvValue 'NOTIFY_MONTHLY_REPORT' $Monthly }
-    if ($Quiet -or (Get-EnvValue 'NOTIFY_QUIET_HOURS')) { Set-EnvValue 'NOTIFY_QUIET_HOURS' $Quiet }
-    if ($Weekends -or (Get-EnvValue 'NOTIFY_QUIET_WEEKENDS')) { Set-EnvValue 'NOTIFY_QUIET_WEEKENDS' $Weekends }
+    # In one write: half of the group stops api from starting.
+    $pairs = @('SMTP_HOST', $SmtpHost)
+    if ($Port -or (Get-EnvValue 'SMTP_PORT')) { $pairs += @('SMTP_PORT', $Port) }
+    if ($Secure -or (Get-EnvValue 'SMTP_SECURE')) { $pairs += @('SMTP_SECURE', $Secure) }
+    if ($User) { $pairs += @('SMTP_USER', $User, 'SMTP_PASSWORD', "'$Password'") }
+    else { $pairs += @('SMTP_USER', '', 'SMTP_PASSWORD', '') }
+    $pairs += @('NOTIFY_FROM', $From, 'NOTIFY_TO', $To, 'PUBLIC_URL', $Url)
+    if ($Remind -or (Get-EnvValue 'NOTIFY_REMIND_HOURS')) { $pairs += @('NOTIFY_REMIND_HOURS', $Remind) }
+    if ($Monthly -or (Get-EnvValue 'NOTIFY_MONTHLY_REPORT')) { $pairs += @('NOTIFY_MONTHLY_REPORT', $Monthly) }
+    if ($Quiet -or (Get-EnvValue 'NOTIFY_QUIET_HOURS')) { $pairs += @('NOTIFY_QUIET_HOURS', $Quiet) }
+    if ($Weekends -or (Get-EnvValue 'NOTIFY_QUIET_WEEKENDS')) { $pairs += @('NOTIFY_QUIET_WEEKENDS', $Weekends) }
+    Set-EnvValues $pairs
 }
 
 # "every 4 h", or "off" while NOTIFY_REMIND_HOURS is empty or 0.
@@ -625,6 +659,35 @@ function Read-Notifications {
     Write-Host '  Settings, Notifications, has a "Send test email" button once deployed.'
 }
 
+function Test-SettingsGiven { return [bool]($O.WebPort -or $O.Sets.Count -gt 0 -or (Test-NotifyFlags)) }
+
+# True when no flag was given for $Key, or .env already has what it means.
+function Test-SameSetting([string]$Key, [string]$Given, [string]$Wanted) { return (-not $Given) -or ((Get-EnvValue $Key) -ceq $Wanted) }
+function ConvertFrom-OnOff([string]$Value) { if ($Value -eq 'on') { 'true' } elseif ($Value -eq 'off') { 'false' } else { $Value } }
+function ConvertFrom-Off([string]$Value) { if ($Value -eq 'off') { '' } else { $Value } }
+
+# True when .env already says all the flags do, so a first deploy's command can be run again to upgrade.
+# An SMTP login never matches: its password is on stdin, and there is no comparing it without reading it.
+function Test-SettingsMatchEnv {
+    if (-not (Test-SameSetting 'WEB_PORT' $O.WebPort $O.WebPort)) { return $false }
+    foreach ($kv in $O.Sets) {
+        $key = $kv.Split('=', 2)[0]
+        $value = if ($kv.Contains('=')) { $kv.Split('=', 2)[1] } else { '' }
+        if ($key -notin (@('WEB_PORT', 'TRUST_PROXY') + $Tunables) -or (Get-EnvValue $key) -cne $value) { return $false }
+    }
+    return (-not $O.SmtpUser) -and
+        (Test-SameSetting 'SMTP_HOST' $O.SmtpHost (ConvertFrom-Off $O.SmtpHost)) -and
+        (Test-SameSetting 'SMTP_PORT' $O.SmtpPort $O.SmtpPort) -and
+        (Test-SameSetting 'SMTP_SECURE' $O.SmtpSecure $O.SmtpSecure) -and
+        (Test-SameSetting 'NOTIFY_FROM' $O.NotifyFrom $O.NotifyFrom) -and
+        (Test-SameSetting 'NOTIFY_TO' $O.NotifyTo ($O.NotifyTo -replace ' ', '')) -and
+        (Test-SameSetting 'PUBLIC_URL' $O.PublicUrl ($O.PublicUrl -replace '/$', '')) -and
+        (Test-SameSetting 'NOTIFY_REMIND_HOURS' $O.NotifyRemindHours $O.NotifyRemindHours) -and
+        (Test-SameSetting 'NOTIFY_MONTHLY_REPORT' $O.NotifyMonthlyReport (ConvertFrom-OnOff $O.NotifyMonthlyReport)) -and
+        (Test-SameSetting 'NOTIFY_QUIET_HOURS' $O.NotifyQuietHours (ConvertFrom-Off $O.NotifyQuietHours)) -and
+        (Test-SameSetting 'NOTIFY_QUIET_WEEKENDS' $O.NotifyQuietWeekends (ConvertFrom-OnOff $O.NotifyQuietWeekends))
+}
+
 function Set-FlagsInEnv {
     if ($O.WebPort) {
         if (-not (Test-Setting 'WEB_PORT' $O.WebPort)) { Fail "--web-port: '$($O.WebPort)' is not PORT or ADDR:PORT" }
@@ -677,14 +740,33 @@ function Read-Tunables {
     }
 }
 
-function Add-MissingSecrets {
-    $filled = @()
-    foreach ($k in $Secrets) {
-        # An older install's root already has a password, DB_PASSWORD; deploy moves it over (Invoke-MigrateRootPassword).
-        if ($k -eq 'DB_ROOT_PASSWORD' -and $script:LegacyRoot) { continue }
-        if (-not (Get-EnvValue $k)) { Set-EnvValue $k (New-Secret); $filled += $k }
+# Generates each secret .env lacks. A database volume takes its passwords only when it is made, and boards
+# hold the Device token, so for an install that already has one a missing secret is lost, not new. $New says
+# .env was created just now, which Invoke-Install has checked for that.
+function Add-MissingSecrets([bool]$New = $false) {
+    # An older install's root already has a password, DB_PASSWORD; deploy moves it over (Invoke-MigrateRootPassword).
+    $missing = @($Secrets | Where-Object { -not ($_ -eq 'DB_ROOT_PASSWORD' -and $script:LegacyRoot) -and -not (Get-EnvValue $_) })
+    if ($missing.Count -eq 0) { return }
+    if (-not $New -and ($missing -join ' ') -ne 'ADMIN_TOKEN') {
+        $docker = Test-DockerAnswers
+        if ($docker -eq $false) { Fail ".env lacks $($missing -join ' '), and Docker does not answer, so this script cannot tell whether a database already uses the old one. Start Docker (deploy.ps1 preflight says what is wrong), then run this again" }
+        if ($docker -and (Test-DbVolume)) { Stop-LostSecrets ".env lacks $($missing -join ' ')" }
     }
-    if ($filled.Count -gt 0) { Ok "Generated $($filled -join ' ') (never printed; see: deploy.ps1 info --reveal)" }
+    $pairs = @()
+    foreach ($k in $missing) { $pairs += @($k, (New-Secret)) }
+    Set-EnvValues $pairs
+    Ok "Generated $($missing -join ' ') (never printed; see: deploy.ps1 info --reveal)"
+}
+
+function Stop-LostSecrets([string]$What) {
+    Fail "$What, but this install's database (volume $(Get-ProjectName)_db-data) exists and opens only with the passwords it was made with. Nothing was changed. Put .env back from a copy; without one, see DEPLOYMENT.md, `"If .env is lost`""
+}
+
+# True or false for whether the daemon answers; nothing where docker is not installed, so holds no database.
+function Test-DockerAnswers {
+    if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { return $null }
+    & docker info 2>$null | Out-Null
+    return ($LASTEXITCODE -eq 0)
 }
 
 # The project Compose itself runs under: -p or COMPOSE_PROJECT_NAME when given, otherwise the
@@ -791,7 +873,7 @@ function Invoke-Install {
     if (Test-Path -LiteralPath $EnvPath) {
         Ok '.env exists; keeping it'
         Add-MissingSecrets
-        if ($O.WebPort -or $O.Sets.Count -gt 0 -or (Test-NotifyFlags)) {
+        if (Test-SettingsGiven) {
             if ($O.Reconfigure -or ((Test-Interactive) -and (Confirm-Choice 'Write the given settings into the existing .env? Secrets are kept.' $false))) { Set-FlagsInEnv }
             else { Warn 'settings given but .env left unchanged; add --reconfigure to apply them' }
         }
@@ -800,16 +882,18 @@ function Invoke-Install {
         }
     }
     else {
-        Write-Lines $EnvPath (Read-Lines $ExamplePath)
+        if (Test-DbVolume) { Stop-LostSecrets 'there is no .env here' }
+        try { Write-Lines $EnvPath (Read-Lines $ExamplePath) }
+        catch { Remove-Item -LiteralPath $EnvPath -Force -ErrorAction SilentlyContinue; Fail "cannot write .env ($($_.Exception.Message))" }
         Protect-EnvFile
         Ok 'created .env from .env.example'
-        Add-MissingSecrets
+        Add-MissingSecrets $true
         # Pin the project, which names the database volume, to the one Compose picks now (the
         # folder name, or -p), so a renamed or moved checkout keeps its data. Written once, here.
         $name = if ($O.Project) { $O.Project } else { Get-ProjectName }
         Set-EnvValue 'COMPOSE_PROJECT_NAME' $name
         Ok "COMPOSE_PROJECT_NAME=$name (names the database volume, ${name}_db-data)"
-        if ($O.WebPort -or $O.Sets.Count -gt 0 -or (Test-NotifyFlags) -or -not (Test-Interactive)) { Set-FlagsInEnv } else { Read-Tunables }
+        if ((Test-SettingsGiven) -or -not (Test-Interactive)) { Set-FlagsInEnv } else { Read-Tunables }
     }
     Protect-EnvFile
     Ok "web port $(Get-WebPortSetting), project $(Get-ProjectName)"
@@ -931,15 +1015,64 @@ function Get-AppVersion {
     return "$version".Trim()
 }
 
+# The version api's container was built from, running or not, as APP_VERSION above.
+function Get-InstalledVersion {
+    $id = @(& docker compose @DcArgs ps -aq api 2>$null)[0]
+    if (-not $id) { return '' }
+    foreach ($line in @(& docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' $id 2>$null)) {
+        if ("$line".StartsWith('APP_VERSION=')) { return "$line".Substring(12).Trim() }
+    }
+    return ''
+}
+
+# A new version's migrations run as api starts and are not undone, so the database is saved first. Not
+# when the same commit is deployed again, nor on a first install.
+function Invoke-BackupBeforeUpgrade {
+    if (-not (Test-DbVolume)) { return }
+    $script:PreviousVersion = Get-InstalledVersion
+    # The move of root's password has just made one.
+    if ($script:LastBackup) { return }
+    if ($env:APP_VERSION -and $script:PreviousVersion -eq $env:APP_VERSION -and -not (& git -C $RepoDir status --porcelain --untracked-files=no 2>$null)) { return }
+    if ($O.NoBackup) { Warn 'upgrading without a backup (--no-backup)'; return }
+    if (-not (Test-Running 'db')) {
+        Invoke-Dc up -d --wait --wait-timeout 600 db
+        if ($LASTEXITCODE -ne 0) { Warn 'db does not start, so the database could not be backed up before this deploy'; return }
+    }
+    Write-Host ''
+    Write-Host '  This deploy changes the version, so the database is backed up first (--no-backup skips it).'
+    Invoke-Backup
+}
+
+# After a deploy that did not come up: what there is to go back to.
+function Show-HowToGoBack {
+    Write-Host ''
+    if ($script:PreviousVersion -and $script:PreviousVersion -ne $env:APP_VERSION) {
+        Write-Host "  To go back to the version that ran before ($($script:PreviousVersion)):"
+        Write-Host "    git checkout $($script:PreviousVersion.Split(' ')[0]); deploy\deploy.ps1 deploy --no-pull"
+        Write-Host '  It runs on the newer tables, so the data stays (DEPLOYMENT.md, "Rolling back").'
+    }
+    if ($script:LastBackup) { Write-Host "  The database from before this deploy: $script:LastBackup" }
+}
+
 function Invoke-Deploy {
+    # First, so everything below is the new version's script, run once.
+    Invoke-MaybePull
+    Assert-NoUnfinishedRestore
     if (-not (Test-Path -LiteralPath $EnvPath)) { Invoke-Install }
+    elseif ((Test-SettingsGiven) -and -not (Test-SettingsMatchEnv)) {
+        if (-not $O.Reconfigure -and -not (Test-Interactive)) { Fail 'the settings given are not what .env has, and deploy does not change an existing .env by itself. Nothing was changed. Add --reconfigure to apply them, or leave them out' }
+        Invoke-Install
+    }
+    elseif ($O.Reconfigure -and (Test-Interactive)) { Invoke-Install }
+    # .env has the port from here on: one given but turned down at the prompt is not the one to check.
+    $O.WebPort = ''
     Invoke-MigrateRootPassword
     Add-MissingSecrets
     Assert-Secrets
-    Invoke-MaybePull
     if (-not (Invoke-Preflight)) { Fail 'preflight failed; fix the [FAIL] lines above' }
     # After the pull, so the version is the code being built.
     $env:APP_VERSION = Get-AppVersion
+    Invoke-BackupBeforeUpgrade
     # A plain `up --build` reuses whatever node and nginx base images are cached, so a server
     # would never get their security patches; --pull checks for newer ones on every deploy.
     Step 'Build with fresh base images (docker compose build --pull)'
@@ -950,10 +1083,11 @@ function Invoke-Deploy {
     if ($LASTEXITCODE -ne 0) {
         Invoke-Dc ps
         Write-Host 'Last api log lines:'; Invoke-Dc logs --tail 40 api
+        Show-HowToGoBack
         Fail 'the stack did not become healthy'
     }
     Step 'Health through web'
-    if (-not (Test-Health 30)) { Fail 'the stack is up but /api/health through web failed; see: deploy.ps1 logs' }
+    if (-not (Test-Health 30)) { Show-HowToGoBack; Fail 'the stack is up but /api/health through web failed; see: deploy.ps1 logs' }
     Write-Host ''
     Write-Line "Deployed. Dashboard: $(Get-SiteUrl)  (a fresh install signs in as admin / admin, then asks for a new password)" 'Green'
 }
@@ -962,6 +1096,7 @@ function Invoke-Status {
     if (-not (Test-Path -LiteralPath $EnvPath)) { Fail 'not installed here yet (no .env); run: deploy.ps1 deploy' }
     Step "Containers ($(Get-ProjectName))"
     Invoke-Dc ps
+    Assert-NoUnfinishedRestore
     Step 'Health'
     if (-not (Test-Running 'web')) { Bad 'web is not running'; Fail 'the stack is not running' }
     if (-not (Test-Health 3)) { Fail 'unhealthy' }
@@ -974,10 +1109,23 @@ function Invoke-Logs {
     Invoke-Dc @a
 }
 
+# What to do about a restore that did not finish; nothing when there is none.
+function Get-UnfinishedRestore {
+    if (-not (Test-Path -LiteralPath $RestoreMark)) { return '' }
+    $before = @(Read-Lines $RestoreMark)[0]
+    return "a restore did not finish, so the database is empty or half there and api stays stopped. Put back the state from before it: deploy.ps1 restore --file $before (or another backup)"
+}
+function Assert-NoUnfinishedRestore {
+    $why = Get-UnfinishedRestore
+    if ($why) { Fail $why }
+}
+
 # The dump is made and checked inside the db container and copied out, so no binary data
 # passes through a PowerShell pipeline.
 function Invoke-Backup {
     Step 'Back up the database'
+    # Half a database is no backup.
+    Assert-NoUnfinishedRestore
     if (-not (Test-Running 'db')) { Fail 'db is not running; start the stack first (deploy.ps1 deploy)' }
     if (-not (Test-Path -LiteralPath $BackupDir)) { New-Item -ItemType Directory -Path $BackupDir | Out-Null }
     $name = "$(Get-ProjectName)_$(Get-Date -Format 'yyyyMMdd-HHmmss').sql.gz"
@@ -1037,33 +1185,58 @@ function Invoke-Restore {
     if ($LASTEXITCODE -ne 0) { Fail 'could not copy the backup into the db container' }
     Invoke-Dc exec -T db gzip -t $tmp
     if ($LASTEXITCODE -ne 0) { Invoke-Dc exec -T db rm -f $tmp; Fail "$($O.File) is not a readable .sql.gz" }
+    # mysqldump writes this line last, so a dump without it was cut short.
+    Invoke-Dc exec -T db sh -c "gzip -dc $tmp | tail -n 3 | grep -q 'Dump completed'"
+    if ($LASTEXITCODE -ne 0) { Invoke-Dc exec -T db rm -f $tmp; Fail "$($O.File) is cut short: it does not end with mysqldump's `"Dump completed`" line. Nothing was changed" }
     try { Confirm-Typed "This replaces the whole $(Get-ProjectName) database with $($O.File): every table, including any the backup does not have." }
     catch { Invoke-Dc exec -T db rm -f $tmp; throw }
-    Invoke-Backup
-    Ok "the current database is saved in $script:LastBackup"
-    Invoke-Dc stop api
-    # Into an empty database, so a table the dump lacks (one a later version added) does not survive
-    # with rows from after the backup (.scratch/prodtest/resilience.md S5). The temperature user's
-    # grant is on the database name and survives the drop; the api's migrations recreate whatever
-    # newer tables the dump lacks, empty, when it starts.
-    Invoke-Dc exec -T db sh -c "MYSQL_PWD=`$MYSQL_ROOT_PASSWORD mysql -uroot -e 'DROP DATABASE IF EXISTS ``$DbName``; CREATE DATABASE ``$DbName``'"
-    if ($LASTEXITCODE -ne 0) {
+    if (Test-Path -LiteralPath $RestoreMark) {
+        $script:LastBackup = @(Read-Lines $RestoreMark)[0]
+        Warn "an earlier restore did not finish, so what is there now is not backed up; the state from before it is $script:LastBackup"
+    }
+    else {
+        Invoke-Backup
+        Ok "the current database is saved in $script:LastBackup"
+        try { Write-Lines $RestoreMark @($script:LastBackup) }
+        catch { Remove-Item -LiteralPath $RestoreMark -Force -ErrorAction SilentlyContinue; Fail "cannot write to backups\ ($($_.Exception.Message)); nothing was changed" }
+    }
+    $ended = $false
+    try {
+        Write-Host '  api is stopped until this is done; do not close this window.'
+        Invoke-Dc stop api
+        # Into an empty database, so a table the dump lacks (one a later version added) does not survive
+        # with rows from after the backup (.scratch/prodtest/resilience.md S5). The temperature user's
+        # grant is on the database name and survives the drop; the api's migrations recreate whatever
+        # newer tables the dump lacks, empty, when it starts.
+        # A step that fails leaves api stopped: started on half a database, it would make the rest of the
+        # tables empty, with no Devices and the first sign-in's password.
+        Invoke-Dc exec -T db sh -c "MYSQL_PWD=`$MYSQL_ROOT_PASSWORD mysql -uroot -e 'DROP DATABASE IF EXISTS ``$DbName``; CREATE DATABASE ``$DbName``'"
+        if ($LASTEXITCODE -ne 0) {
+            Invoke-Dc exec -T db rm -f $tmp
+            $ended = $true
+            Fail "could not empty the database: $(Get-UnfinishedRestore)"
+        }
+        Invoke-Dc exec -T db sh -c "gzip -dc $tmp | MYSQL_PWD=`$MYSQL_ROOT_PASSWORD mysql -uroot $DbName"
+        $restored = $LASTEXITCODE
         Invoke-Dc exec -T db rm -f $tmp
+        if ($restored -ne 0) { $ended = $true; Fail "the dump did not load: $(Get-UnfinishedRestore)" }
+        Remove-Item -LiteralPath $RestoreMark -Force
+        Ok "restored $($O.File)"
         Invoke-Dc up -d --wait api
-        Fail "could not empty the database before the restore; put the previous state back with: deploy.ps1 restore --file $script:LastBackup"
+        $started = $LASTEXITCODE
+        $ended = $true
+        if ($started -ne 0) { Fail 'api did not come back healthy; see: deploy.ps1 logs --service api' }
     }
-    Invoke-Dc exec -T db sh -c "gzip -dc $tmp | MYSQL_PWD=`$MYSQL_ROOT_PASSWORD mysql -uroot $DbName"
-    $restored = $LASTEXITCODE
-    Invoke-Dc exec -T db rm -f $tmp
-    if ($restored -ne 0) {
-        Invoke-Dc up -d --wait api
-        Fail "the restore failed part-way; put the previous state back with: deploy.ps1 restore --file $script:LastBackup"
+    finally {
+        # Ctrl-C, with api down. Straight to the console: a stopped pipeline takes no more output.
+        if (-not $ended) {
+            $why = Get-UnfinishedRestore
+            if (-not $why) { $why = 'the backup is restored but api was not started; start it with: deploy.ps1 deploy' }
+            [Console]::Error.WriteLine("Error: stopped: $why")
+        }
     }
-    Ok "restored $($O.File)"
-    Invoke-Dc up -d --wait api
-    if ($LASTEXITCODE -ne 0) { Fail 'api did not come back healthy; see: deploy.ps1 logs --service api' }
     # The restored database knows only the backups before its own; the one just made is the latest.
-    Write-BackupRecord
+    if ($script:LastBackupAt) { Write-BackupRecord }
     if (-not (Test-Health 30)) { Fail 'unhealthy after the restore' }
 }
 
@@ -1108,7 +1281,7 @@ function Invoke-Info {
 # Admin token comes from api's environment, so it is on no command line. Prints one line per
 # Device ("previous HOSTNAME" or "unheard HOSTNAME") and exits 0 when there are none, 3 otherwise.
 # Template literals only: no quote characters, which Windows PowerShell 5.1 would mangle on the way.
-$RotationJs = 'fetch(`http://127.0.0.1:3001/api/devices/rotation`,{headers:{authorization:`Bearer ${process.env.ADMIN_TOKEN}`}}).then(async(r)=>{if(!r.ok)throw new Error(`GET /api/devices/rotation answered ${r.status}`);const b=await r.json();for(const d of b.previous)console.log(`previous ${d.hostname}`);for(const d of b.unheard)console.log(`unheard ${d.hostname}`);process.exit(b.previous.length+b.unheard.length===0?0:3)}).catch((e)=>{console.error(e.message);process.exit(1)})'
+$RotationJs = 'fetch(`http://127.0.0.1:3001/api/devices/rotation`,{headers:{authorization:`Bearer ${process.env.ADMIN_TOKEN}`}}).then(async(r)=>{if(!r.ok)throw new Error(`GET /api/devices/rotation answered ${r.status}`);const b=await r.json();if(!b.active){process.exit(4)}for(const d of b.previous)console.log(`previous ${d.hostname}`);for(const d of b.unheard)console.log(`unheard ${d.hostname}`);process.exit(b.previous.length+b.unheard.length===0?0:3)}).catch((e)=>{console.error(e.message);process.exit(1)})'
 
 # Recreates whatever the changed .env touches (api for the tokens) and waits for health.
 function Invoke-ApplyEnv {
@@ -1129,12 +1302,10 @@ function Invoke-RotateDeviceToken {
     if (-not (Test-Running 'api')) { Fail 'api is not running; start the stack first (deploy.ps1 deploy)' }
     if (-not (Confirm-Choice 'Generate a new Device token? Boards keep reporting with the current one until --finish.' $true)) { Fail 'not rotated; nothing was changed' }
     $old = Get-EnvValue 'DEVICE_TOKEN'
-    Set-EnvValue 'DEVICE_TOKEN_PREVIOUS' $old
-    Set-EnvValue 'DEVICE_TOKEN' (New-Secret)
+    Set-EnvValues @('DEVICE_TOKEN_PREVIOUS', $old, 'DEVICE_TOKEN', (New-Secret))
     Ok 'DEVICE_TOKEN is new; the old one is DEVICE_TOKEN_PREVIOUS, accepted until --finish'
     if (-not (Invoke-ApplyEnv)) {
-        Set-EnvValue 'DEVICE_TOKEN' $old
-        Set-EnvValue 'DEVICE_TOKEN_PREVIOUS' ''
+        Set-EnvValues @('DEVICE_TOKEN', $old, 'DEVICE_TOKEN_PREVIOUS', '')
         [void](Invoke-ApplyEnv)
         Fail 'api did not come back with both tokens; .env is back to the old token alone'
     }
@@ -1168,6 +1339,7 @@ function Invoke-FinishRotation {
         }
         Confirm-Typed 'The Devices above stop reporting until they are reflashed with the new token.'
     }
+    elseif ($rc -eq 4) { Fail 'api is not running with the previous token, so it cannot say which Devices still need it (the rotation was interrupted before api restarted). Nothing was changed. Run deploy.ps1 deploy, wait a Report interval, and run --finish again' }
     else { Fail "could not read the rotation list from api: $($out -join ' ')" }
     Set-EnvValue 'DEVICE_TOKEN_PREVIOUS' ''
     if (-not (Invoke-ApplyEnv)) { Fail 'api did not come back healthy; see: deploy.ps1 logs --service api' }
@@ -1255,6 +1427,7 @@ function Invoke-Uninstall {
         Confirm-Typed "This deletes the $(Get-ProjectName) database volume for good. Back up first if in doubt."
         Invoke-Dc down -v --rmi local --remove-orphans
         if ($LASTEXITCODE -ne 0) { Fail 'docker compose down failed' }
+        Remove-Item -LiteralPath $RestoreMark -Force -ErrorAction SilentlyContinue
         Ok 'containers, built images, and the database volume removed'
     }
     else {
